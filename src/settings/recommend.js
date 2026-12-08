@@ -36,7 +36,7 @@ export function recommend({ printer, material, nozzle, quality, purpose, style, 
   let layer = clamp(nozzle * q.layerFactor, nozzle * 0.2, nozzle * 0.75);
   if (nozzle === 0.4) layer = { draft: 0.28, standard: 0.2, fine: 0.12, ultra: 0.08 }[q.id];
   if (style === 'lithophane') { layer = Math.min(layer, 0.12); notes.push('Lithophane: thin layers make smoother shading.'); }
-  if (style === 'relief' || style === 'figurine') layer = Math.min(layer, nozzle === 0.4 ? 0.16 : layer);
+  if (style === 'relief' || style === 'figurine' || style === 'object') layer = Math.min(layer, nozzle === 0.4 ? 0.16 : layer);
   if (style === 'voxel' || style === 'lowpoly') layer = Math.max(layer, Math.min(0.2, nozzle * 0.5));
   layer = round(layer, 0.01);
   const firstLayer = round(clamp(nozzle * 0.5, 0.2, nozzle * 0.75), 0.01);
@@ -47,7 +47,7 @@ export function recommend({ printer, material, nozzle, quality, purpose, style, 
   if (purpose === 'functional') { walls = 3; infill = 25; pattern = 'gyroid'; }
   if (purpose === 'strong') { walls = 5; infill = 40; pattern = 'gyroid'; }
   if (style === 'lithophane') { walls = 10; infill = 100; pattern = 'rectilinear'; notes.push('Lithophane: printed 100% solid so light passes through evenly.'); }
-  if (style === 'figurine' || style === 'lowpoly') { walls = Math.max(walls, 3); infill = Math.max(infill, 12); }
+  if (style === 'figurine' || style === 'lowpoly' || style === 'object') { walls = Math.max(walls, 3); infill = Math.max(infill, 12); }
   if (style === 'silhouette' || style === 'relief') walls = Math.max(walls, 3);
   const shellMm = purpose === 'strong' ? 1.2 : purpose === 'functional' ? 1.0 : 0.8;
   let topLayers = Math.max(4, Math.ceil(shellMm / layer));
@@ -102,7 +102,7 @@ export function recommend({ printer, material, nozzle, quality, purpose, style, 
       notes.push('Supports OFF: no significant overhangs detected.');
     }
   }
-  if (style === 'figurine' || style === 'lowpoly' || style === 'relief' || style === 'lithophane' || style === 'silhouette' || style === 'voxel') {
+  if (style === 'object' || style === 'figurine' || style === 'lowpoly' || style === 'relief' || style === 'lithophane' || style === 'silhouette' || style === 'voxel') {
     // our generated models are built to print flat-side-down
     if (analysis && analysis.overhangRatio < 0.02) supports = false;
   }

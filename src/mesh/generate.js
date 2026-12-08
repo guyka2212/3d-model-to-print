@@ -1,10 +1,25 @@
 // Turns an image (+ AI depth + AI mask) into a closed, printable triangle mesh.
 // All units are millimetres. Z is up; the model sits on Z = 0.
 import {
-  resample, luminance, blur, normalize, distanceTransform, makeField,
+  resample, luminance, blur, normalize, distanceTransform, makeField, equalizeDepth, textureDetail,
 } from '../image/process.js';
 
 export const STYLES = [
+  {
+    id: 'object', name: '3D object', icon: '📦',
+    desc: 'Cuts out the subject and builds a solid straight from the AI depth, keeping flat faces and sharp edges. Best for boxes, products, toys and buildings.',
+    needsDepth: true, needsMask: true,
+    params: [
+      { key: 'width', label: 'Width (mm)', min: 20, max: 250, step: 1, value: 80 },
+      { key: 'depthPct', label: 'Depth (% of width)', min: 5, max: 120, step: 5, value: 50 },
+      { key: 'base', label: 'Back plate thickness (mm)', min: 0.8, max: 10, step: 0.2, value: 2 },
+      { key: 'equalize', label: 'Spread depth over subject', min: 0, max: 1, step: 0.05, value: 0.6 },
+      { key: 'texture', label: 'Surface texture from photo (mm)', min: 0, max: 2, step: 0.1, value: 0.4 },
+      { key: 'resolution', label: 'Detail (grid)', min: 60, max: 360, step: 10, value: 220 },
+      { key: 'smoothing', label: 'Smoothing', min: 0, max: 6, step: 0.5, value: 1 },
+      { key: 'mirror', label: 'Mirror depth to the back (full object, needs supports)', type: 'checkbox', value: false },
+    ],
+  },
   {
     id: 'relief', name: 'Relief plaque', icon: '🖼️',
     desc: 'A raised 3D picture on a flat plate. Best for photos, landscapes and pets. Prints flat with no supports.',
@@ -16,6 +31,8 @@ export const STYLES = [
       { key: 'resolution', label: 'Detail (grid)', min: 60, max: 400, step: 10, value: 220 },
       { key: 'smoothing', label: 'Smoothing', min: 0, max: 6, step: 0.5, value: 1 },
       { key: 'contrast', label: 'Depth contrast', min: 0.4, max: 2.5, step: 0.1, value: 1 },
+      { key: 'equalize', label: 'Spread depth evenly', min: 0, max: 1, step: 0.05, value: 0.6 },
+      { key: 'texture', label: 'Surface texture from photo (mm)', min: 0, max: 2, step: 0.1, value: 0.4 },
       { key: 'subjectOnly', label: 'Flatten background', type: 'checkbox', value: false },
       { key: 'invert', label: 'Invert (engrave)', type: 'checkbox', value: false },
     ],
@@ -254,8 +271,10 @@ export function generateMesh(styleId, src, p) {
       const cell = p.width / (cols - 1);
       let d = depth || luminance(imageData);
       d = blur(d, p.smoothing * (W / cols), 2);
-      d = normalize(d);
+      const fm = p.subjectOnly ? mask : null;
+      d = equalizeDepth(d, fm, p.equalize ?? 0);
       const g = resample(d, cols, rows);
+      const tex = p.texture > 0 ? resample(textureDetail(imageData, Math.max(2, W / 80)), cols, rows) : null;
       const m = p.subjectOnly ? resample(mask, cols, rows) : null;
       const top = new Float32Array(cols * rows);
       const bottom = new Float32Array(cols * rows);
@@ -263,10 +282,51 @@ export function generateMesh(styleId, src, p) {
       for (let k = 0; k < top.length; k++) {
         let v = applyContrast(g.data[k], p.contrast);
         if (p.invert) v = 1 - v;
-        if (m) v *= Math.min(1, Math.max(0, m.data[k]));
-        top[k] = p.base + v * p.height;
+        let mk = 1;
+        if (m) { mk = Math.min(1, Math.max(0, m.data[k])); v *= mk; }
+        let z = p.base + v * p.height;
+        if (tex) z += tex.data[k] * p.texture * 0.5 * mk * (p.invert ? -1 : 1);
+        top[k] = Math.max(p.base * 0.5, z);
       }
       return buildHeightfieldSolid({ cols, rows, cell, top, bottom, inside });
+    }
+
+    case 'object': {
+      const cropped = cropToMask({ depth, lum: luminance(imageData) }, mask);
+      const cm = cropped.mask;
+      const { cols, rows } = gridSize(cm.width, cm.height, p.resolution);
+      const cell = p.width / (cols - 1);
+      const gm = resample(blur(cm, Math.max(0.5, (cm.width / cols) * 0.5), 1), cols, rows);
+      let d = cropped.fields.depth || cropped.fields.lum;
+      d = blur(d, p.smoothing * (cm.width / cols), 2);
+      const gd = equalizeDepth(resample(d, cols, rows), gm, p.equalize);
+      // texture from the cropped image region
+      let tex = null;
+      if (p.texture > 0) {
+        const l = cropped.fields.lum;
+        const low = blur(l, Math.max(2, l.width / 80), 2);
+        const hp = makeField(l.width, l.height);
+        for (let i = 0; i < hp.data.length; i++) hp.data[i] = Math.max(-1, Math.min(1, (l.data[i] - low.data[i]) * 4));
+        tex = resample(hp, cols, rows);
+      }
+      const depthMm = (p.width * p.depthPct) / 100;
+      const top = new Float32Array(cols * rows);
+      const bottom = new Float32Array(cols * rows);
+      const inside = new Uint8Array(cols * rows);
+      for (let k = 0; k < top.length; k++) {
+        if (gm.data[k] < 0.5) continue;
+        inside[k] = 1;
+        let h = gd.data[k] * depthMm + (tex ? tex.data[k] * p.texture * 0.5 : 0);
+        h = Math.max(0, h);
+        top[k] = p.base + h;
+        bottom[k] = p.mirror ? -h : 0;
+      }
+      if (p.mirror) {
+        let minZ = 0;
+        for (let k = 0; k < bottom.length; k++) if (inside[k] && bottom[k] < minZ) minZ = bottom[k];
+        for (let k = 0; k < bottom.length; k++) { top[k] -= minZ; bottom[k] -= minZ; }
+      }
+      return buildHeightfieldSolid({ cols, rows, cell, top, bottom, inside, edgeField: gm.data });
     }
 
     case 'lithophane': {
@@ -301,7 +361,7 @@ export function generateMesh(styleId, src, p) {
       let d = cropped.fields.depth || cropped.fields.lum;
       d = blur(d, smooth, 2);
       const gm = resample(blur(cm, Math.max(0.5, (cw / cols) * 0.5), 1), cols, rows);
-      const gd = normalize(resample(d, cols, rows), gm);
+      const gd = equalizeDepth(resample(d, cols, rows), gm, 0.5);
       // distance to edge, in grid cells → inflation dome
       const dt = distanceTransform(gm, 0.5);
       let maxDt = 0;

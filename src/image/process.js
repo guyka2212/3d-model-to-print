@@ -254,3 +254,40 @@ export function fieldToDataURL(field, maskField = null) {
   ctx.putImageData(img, 0, 0);
   return c.toDataURL();
 }
+
+/**
+ * Spread depth values so the subject uses the full height range.
+ * Mixes linear (percentile-stretched) and histogram-equalised depth.
+ * Without this, a big jump between subject and background squashes all the
+ * detail *inside* the subject into a sliver of the height range.
+ */
+export function equalizeDepth(field, mask = null, amount = 0.6) {
+  const d = field.data;
+  const vals = [];
+  for (let i = 0; i < d.length; i++) if (!mask || mask.data[i] >= 0.5) vals.push(d[i]);
+  if (vals.length < 4) return normalize(field);
+  vals.sort((a, b) => a - b);
+  const q = (p) => vals[Math.min(vals.length - 1, Math.max(0, Math.round(p * (vals.length - 1))))];
+  const lo = q(0.01), hi = q(0.99), r = hi - lo || 1;
+  // CDF lookup via binary search on the sorted values
+  const cdf = (v) => {
+    let a = 0, b = vals.length;
+    while (a < b) { const m = (a + b) >> 1; if (vals[m] < v) a = m + 1; else b = m; }
+    return a / vals.length;
+  };
+  const out = makeField(field.width, field.height);
+  for (let i = 0; i < d.length; i++) {
+    const lin = Math.min(1, Math.max(0, (d[i] - lo) / r));
+    out.data[i] = (1 - amount) * lin + amount * cdf(d[i]);
+  }
+  return out;
+}
+
+/** High-pass of image brightness (fine printed detail: text, tape, labels), roughly -1..1. */
+export function textureDetail(imageData, radius) {
+  const lum = luminance(imageData);
+  const low = blur(lum, Math.max(1, radius), 2);
+  const out = makeField(lum.width, lum.height);
+  for (let i = 0; i < out.data.length; i++) out.data[i] = Math.max(-1, Math.min(1, (lum.data[i] - low.data[i]) * 4));
+  return out;
+}

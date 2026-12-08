@@ -24,7 +24,7 @@ const state = {
   image: null, // { imageData, canvas, hasAlpha, blob }
   depthCache: new Map(), // quality → field
   maskCache: new Map(), // bgMode → field
-  style: 'figurine',
+  style: 'object',
   params: {},
   base: null, // THREE.BufferGeometry as generated / imported (Z-up)
   rotation: new THREE.Matrix4(),

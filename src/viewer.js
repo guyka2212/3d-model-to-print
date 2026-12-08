@@ -1,6 +1,7 @@
 // Three.js preview: a build plate the size of the chosen printer with the model on it.
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { toCreasedNormals } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 
 export class Viewer {
   constructor(container) {
@@ -72,8 +73,12 @@ export class Viewer {
   setModel(geometry, { flat = false } = {}) {
     if (this.mesh) { this.scene.remove(this.mesh); this.mesh.geometry.dispose(); }
     let g = geometry;
-    if (flat) g = g.index ? g.toNonIndexed() : g.clone();
-    g.computeVertexNormals();
+    const tris = (g.index ? g.index.count : g.getAttribute('position').count) / 3;
+    if (flat) { g = g.index ? g.toNonIndexed() : g.clone(); g.computeVertexNormals(); }
+    else if (tris < 600000) {
+      // smooth shading across small kinks (stair-stepped walls) but keep real edges sharp
+      g = toCreasedNormals(g.index ? g.toNonIndexed() : g, Math.PI / 4.5);
+    } else g.computeVertexNormals();
     g.computeBoundingBox();
     this.flat = flat;
     const mat = new THREE.MeshStandardMaterial({ color: this.color, roughness: 0.55, metalness: 0.05, flatShading: flat, vertexColors: false });
