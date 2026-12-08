@@ -2,6 +2,8 @@
 
 A website that turns a picture into a 3D-printable model using AI that runs **in the visitor's browser**, then exports a file for the slicer they use, with settings tuned for their printer and filament.
 
+**Live site: https://guyka2212.github.io/3d-model-to-print/**
+
 Nothing is uploaded to a server. Images, models and AI inference all stay on the user's computer.
 
 ## Features
@@ -34,7 +36,7 @@ npm run dev      # http://localhost:5173
 npm run build    # static site in dist/
 ```
 
-The build is a static site. Host `dist/` anywhere (GitHub Pages, Netlify, Vercel, S3). A GitHub Pages workflow is included in `.github/workflows/deploy.yml`. Enable Pages with "GitHub Actions" as the source and push to `main`.
+The build is a static site. Host `dist/` anywhere (GitHub Pages, Netlify, Vercel, S3). This repo deploys itself: `.github/workflows/deploy.yml` builds the site on every push to `main` (or the development branch) and publishes it to the `gh-pages` branch, which GitHub Pages serves.
 
 AI model weights (about 50–200 MB) download from the Hugging Face Hub the first time someone uses them, and the browser caches them after that. WebGPU (Chrome, Edge, recent Safari) is much faster than the WASM fallback.
 
