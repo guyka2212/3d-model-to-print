@@ -267,6 +267,69 @@ function applyContrast(v, c) {
 }
 
 
+
+/**
+ * Depth near a cut-out's outline is unreliable: the AI blends it into the
+ * background, which makes the rim sag. Throw away a thin band along the outline
+ * and re-grow it from the interior (iterative neighbour averaging), so the
+ * rim continues the surface instead of sagging. Also smooths with a masked blur
+ * that never mixes in background values.
+ */
+function cleanSubjectDepth(d, inside, cols, rows, margin, smoothCells) {
+  const n = cols * rows;
+  // 1) masked blur
+  let v = Float32Array.from(d);
+  if (smoothCells > 0.25) {
+    const md = new Float32Array(n), mw = new Float32Array(n);
+    for (let i = 0; i < n; i++) { mw[i] = inside[i]; md[i] = inside[i] ? d[i] : 0; }
+    const bd = blur({ width: cols, height: rows, data: md }, smoothCells, 2).data;
+    const bw = blur({ width: cols, height: rows, data: mw }, smoothCells, 2).data;
+    for (let i = 0; i < n; i++) v[i] = bw[i] > 1e-3 ? bd[i] / bw[i] : d[i];
+  }
+  // 2) drop the outline band and re-grow it from the inside
+  const dt = distanceTransform({ width: cols, height: rows, data: Float32Array.from(inside) }, 0.5).data;
+  const known = new Uint8Array(n);
+  let anyKnown = false;
+  for (let i = 0; i < n; i++) if (inside[i] && dt[i] > margin) { known[i] = 1; anyKnown = true; }
+  if (!anyKnown) return v;
+  // each rim cell continues the local surface: weighted least-squares plane
+  // through the reliable interior cells around it, evaluated at the rim cell
+  const R = Math.ceil(margin * 2.2);
+  const out = Float32Array.from(v);
+  for (let i = 0; i < n; i++) {
+    if (!inside[i] || known[i]) continue;
+    const x0 = i % cols, y0 = (i / cols) | 0;
+    let sw = 0, sx = 0, sy = 0, sz = 0, sxx = 0, sxy = 0, syy = 0, sxz = 0, syz = 0;
+    for (let dy = -R; dy <= R; dy++) {
+      const y = y0 + dy; if (y < 0 || y >= rows) continue;
+      for (let dx = -R; dx <= R; dx++) {
+        const x = x0 + dx; if (x < 0 || x >= cols) continue;
+        const j = y * cols + x; if (!known[j]) continue;
+        const w = 1 / (1 + dx * dx + dy * dy);
+        sw += w; sx += w * dx; sy += w * dy; sz += w * v[j];
+        sxx += w * dx * dx; sxy += w * dx * dy; syy += w * dy * dy; sxz += w * dx * v[j]; syz += w * dy * v[j];
+      }
+    }
+    if (sw === 0) continue;
+    // solve [sxx sxy sx; sxy syy sy; sx sy sw] [a b c] = [sxz syz sz]; value at (0,0) is c
+    const A = [[sxx, sxy, sx], [sxy, syy, sy], [sx, sy, sw]], B = [sxz, syz, sz];
+    const det = (m) => m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    const D = det(A);
+    if (Math.abs(D) < 1e-9) { out[i] = sz / sw; continue; }
+    const c = det(A.map((r, k) => [r[0], r[1], B[k]])) / D;
+    // never extrapolate beyond the local range of the data (prevents spikes)
+    let lo = Infinity, hi = -Infinity;
+    for (let dy = -R; dy <= R; dy += 2) for (let dx = -R; dx <= R; dx += 2) {
+      const x = x0 + dx, y = y0 + dy; if (x < 0 || y < 0 || x >= cols || y >= rows) continue;
+      const j = y * cols + x; if (known[j]) { lo = Math.min(lo, v[j]); hi = Math.max(hi, v[j]); }
+    }
+    const pad = (hi - lo) * 1.2;
+    out[i] = Math.min(hi + pad, Math.max(lo - pad, c));
+  }
+  v = out;
+  return v;
+}
+
 // ---------------------------------------------------------------------------
 // Plane fitting for the box / building style.
 // Inverse depth (what Depth-Anything predicts) of a flat face is an affine
@@ -340,7 +403,7 @@ function boxHeights(cols, rows, inside, d, k, convex) {
   for (let i = 0; i < d.length; i++) ds[i] = bw[i] > 1e-3 ? bd[i] / bw[i] : 0;
   // stay away from the outline: depth there is blurred into the background
   const dtIn = distanceTransform({ width: cols, height: rows, data: Float32Array.from(inside) }, 0.5).data;
-  const margin = Math.max(3, Math.round(Math.min(cols, rows) * 0.03));
+  const margin = Math.max(3, Math.round(Math.min(cols, rows) * 0.07));
   const ids = [], pts = [];
   for (let j = 2; j < rows - 2; j++) for (let i = 2; i < cols - 2; i++) {
     const kk = j * cols + i;
@@ -476,7 +539,8 @@ export function generateMesh(styleId, src, p) {
       const inside = new Uint8Array(cols * rows);
       for (let k = 0; k < inside.length; k++) inside[k] = gm.data[k] >= 0.5 ? 1 : 0;
       const dRaw = resample(cropped.fields.depth || cropped.fields.lum, cols, rows);
-      const fit = boxHeights(cols, rows, inside, dRaw.data, p.faces, p.convex);
+      const dClean = cleanSubjectDepth(dRaw.data, inside, cols, rows, Math.max(2, Math.round(Math.min(cols, rows) * 0.07)), 0);
+      const fit = boxHeights(cols, rows, inside, dClean, p.faces, p.convex);
       const hn = fit ? fit.h : equalizeDepth(dRaw, gm, 0).data;
       let tex = null;
       if (p.texture > 0) {
@@ -499,9 +563,12 @@ export function generateMesh(styleId, src, p) {
       const { cols, rows } = gridSize(cm.width, cm.height, p.resolution);
       const cell = p.width / (cols - 1);
       const gm = resample(blur(cm, Math.max(0.5, (cm.width / cols) * 0.5), 1), cols, rows);
-      let d = cropped.fields.depth || cropped.fields.lum;
-      d = blur(d, p.smoothing * (cm.width / cols), 2);
-      const gd = equalizeDepth(resample(d, cols, rows), gm, p.equalize);
+      const ins = new Uint8Array(cols * rows);
+      for (let k = 0; k < ins.length; k++) ins[k] = gm.data[k] >= 0.5 ? 1 : 0;
+      const raw = resample(cropped.fields.depth || cropped.fields.lum, cols, rows);
+      const margin = Math.max(2, Math.round(Math.min(cols, rows) * 0.07));
+      const cleaned = { width: cols, height: rows, data: cleanSubjectDepth(raw.data, ins, cols, rows, margin, p.smoothing) };
+      const gd = equalizeDepth(cleaned, gm, p.equalize);
       // texture from the cropped image region
       let tex = null;
       if (p.texture > 0) {
