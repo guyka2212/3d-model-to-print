@@ -14,6 +14,16 @@ import {
 import { MODEL_EXTS, loadModelFile } from './io/importers.js';
 import { weld, toSTL, toOBJ, to3MF, buildSlicerPackage, settingsSheet, download, fmtTime } from './io/exporters.js';
 import { estimateDepth, removeBackground, detectDevice } from './ai/client.js';
+import { PROVIDERS, cloudImageTo3D } from './cloud/providers.js';
+
+// Pseudo-style: full 360° model from an online service (not generated locally).
+const CLOUD_STYLE = {
+  id: 'cloud', name: '360° (online AI)', icon: '🌐',
+  desc: 'A complete, all-round 3D model (back and sides too) made by an online AI service (Meshy or Tripo) with your own API key. Your image is uploaded to that service.',
+  params: [{ key: 'width', label: 'Width (mm)', min: 10, max: 250, step: 1, value: 60 }],
+};
+const ALL_STYLES = [...STYLES, CLOUD_STYLE];
+const styleById = (id) => ALL_STYLES.find((s) => s.id === id);
 
 const $ = (id) => document.getElementById(id);
 
@@ -33,6 +43,8 @@ const state = {
   analysis: null,
 };
 for (const s of STYLES) state.params[s.id] = defaultParams(s.id);
+state.params.cloud = { width: 60 };
+state.cloudGeom = null; // geometry returned by the online service for the current image
 
 const prefs = JSON.parse(localStorage.getItem('printforge-prefs') || '{}');
 const savePrefs = () => localStorage.setItem('printforge-prefs', JSON.stringify({
@@ -114,20 +126,24 @@ for (const id of ['nozzle', 'material', 'quality', 'purpose', 'slicer']) $(id).a
 function renderStyles() {
   const wrap = $('styles');
   wrap.innerHTML = '';
-  for (const s of STYLES) {
+  for (const s of ALL_STYLES) {
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'style' + (s.id === state.style ? ' on' : '');
     b.innerHTML = `<div class="ico">${s.icon}</div><div class="nm">${s.name}</div>`;
-    b.onclick = () => { state.style = s.id; renderStyles(); renderParams(); if (state.base && state.source === 'image') runGenerate(); };
+    b.onclick = () => { state.style = s.id; renderStyles(); renderParams(); if (state.image && (s.id !== 'cloud' || state.cloudGeom)) runGenerate(); };
     wrap.appendChild(b);
   }
-  $('styleDesc').textContent = STYLES.find((s) => s.id === state.style).desc;
+  $('styleDesc').textContent = styleById(state.style).desc;
+  const cloud = state.style === 'cloud';
+  $('cloudPanel').classList.toggle('hidden', !cloud);
+  $('aiRow').classList.toggle('hidden', cloud);
+  $('generateBtn').textContent = cloud ? (state.cloudGeom ? '🌐 Generate a new 360° model (uses credits)' : '🌐 Generate 360° model (uses credits)') : '✨ Make 3D model';
 }
 
 let regenTimer;
 function renderParams() {
-  const style = STYLES.find((s) => s.id === state.style);
+  const style = styleById(state.style);
   const vals = state.params[style.id];
   const wrap = $('params');
   wrap.innerHTML = '';
@@ -187,6 +203,7 @@ async function handleImage(file) {
   state.image = img;
   state.depthCache.clear();
   state.maskCache.clear();
+  state.cloudGeom = null;
   state.base = null;
   state.rotation.identity();
   state.scale = 1;
@@ -273,8 +290,9 @@ async function getDepth(mask) {
 }
 
 let generating = false, pendingGen = false;
-async function runGenerate() {
+async function runGenerate({ cloudRequest = false } = {}) {
   if (!state.image) return;
+  if (state.style === 'cloud') return runCloud(cloudRequest);
   if (generating) { pendingGen = true; return; }
   generating = true;
   try {
@@ -302,7 +320,75 @@ async function runGenerate() {
     if (pendingGen) { pendingGen = false; runGenerate(); }
   }
 }
-$('generateBtn').onclick = () => runGenerate();
+$('generateBtn').onclick = () => runGenerate({ cloudRequest: true });
+
+// ------------------------------------------------------------------ online 360° generation
+fillSelect($('cloudProvider'), PROVIDERS.map((p) => ({ label: p.name, value: p.id })), localStorage.getItem('printforge-cloud-provider') || 'meshy');
+$('cloudProxy').value = localStorage.getItem('printforge-cloud-proxy') || '';
+function syncCloudProvider() {
+  const p = PROVIDERS.find((x) => x.id === $('cloudProvider').value);
+  $('cloudSite').href = p.site; $('cloudSite').textContent = p.site.replace(/^https:\/\//, '');
+  $('cloudKey').placeholder = p.keyHint;
+  const saved = localStorage.getItem('printforge-cloud-key-' + p.id);
+  $('cloudKey').value = saved || '';
+  $('cloudRemember').checked = !!saved;
+  localStorage.setItem('printforge-cloud-provider', p.id);
+}
+syncCloudProvider();
+$('cloudProvider').onchange = syncCloudProvider;
+$('cloudProxy').onchange = () => localStorage.setItem('printforge-cloud-proxy', $('cloudProxy').value.trim());
+const saveKey = () => {
+  const k = 'printforge-cloud-key-' + $('cloudProvider').value;
+  if ($('cloudRemember').checked && $('cloudKey').value.trim()) localStorage.setItem(k, $('cloudKey').value.trim());
+  else localStorage.removeItem(k);
+};
+$('cloudRemember').onchange = saveKey;
+$('cloudKey').onchange = saveKey;
+
+function placeCloud() {
+  // scale the service's model (arbitrary units) to the requested width
+  const g = state.cloudGeom.clone();
+  g.computeBoundingBox();
+  const sz = g.boundingBox.getSize(new THREE.Vector3());
+  const f = state.params.cloud.width / Math.max(1e-6, sz.x);
+  g.scale(f, f, f);
+  state.base = g;
+  placeModel(state._lastStyle !== 'cloud');
+  state._lastStyle = 'cloud';
+}
+
+let cloudAbort = null;
+async function runCloud(request) {
+  if (state.cloudGeom && !request) { placeCloud(); return; }
+  if (!request) return;
+  if (cloudAbort) return;
+  const provider = $('cloudProvider').value;
+  const name = PROVIDERS.find((p) => p.id === provider).name;
+  if (!$('cloudKey').value.trim()) { toast(`Enter your ${name} API key first.`, true); $('cloudKey').focus(); return; }
+  if (!confirm(`Upload this image to ${name} and use credits on your account to make a 360° model?`)) return;
+  cloudAbort = new AbortController();
+  try {
+    const { buffer, ext } = await cloudImageTo3D({
+      provider, key: $('cloudKey').value, proxy: $('cloudProxy').value, blob: state.image.blob,
+      onProgress: (t, p) => busy(t, p), signal: cloudAbort.signal,
+    });
+    busy('Preparing the model…');
+    const { geometry, upAxis } = await loadModelFile(new File([buffer], `cloud.${ext}`));
+    if (upAxis === 'y') geometry.rotateX(Math.PI / 2);
+    state.cloudGeom = geometry;
+    state.rotation.identity();
+    state.scale = 1;
+    placeCloud();
+    renderStyles();
+    toast(`Done! ${name} made a full 360° model.`);
+  } catch (e) {
+    console.error(e);
+    toast(e.message || String(e), true, 12000);
+  } finally {
+    cloudAbort = null;
+    idle();
+  }
+}
 $('aiQuality').onchange = () => { savePrefs(); runGenerate(); };
 $('bgMode').onchange = () => runGenerate();
 
@@ -420,7 +506,7 @@ function openPrint() {
   state.analysis = analyzeGeometry(state.placed, material.maxOverhangAngle);
   const style = state.source === 'image' ? state.style : 'imported';
   const s = recommend({ printer, material, nozzle, quality: $('quality').value, purpose: $('purpose').value, style, analysis: state.analysis });
-  const styleName = state.source === 'image' ? STYLES.find((x) => x.id === state.style).name : null;
+  const styleName = state.source === 'image' ? styleById(state.style).name : null;
   lastExport = { s, printer, material, slicer, styleName };
 
   $('dlgTitle').textContent = `Print on ${printer.custom ? 'your printer' : `${printer.brand} ${printer.name}`} with ${slicer.name}`;

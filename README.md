@@ -12,7 +12,10 @@ Nothing is uploaded to a server. Images, models and AI inference all stay on the
   - Depth estimation: Depth-Anything V2 (Small or Base)
   - Background removal: RMBG-1.4, falling back to ISNet, then MODNet
   - If the models can't load (offline, blocked), it falls back to a brightness-based depth estimate and a colour-key cut-out, so it always works
-- **6 styles**: Relief plaque, 3D figurine (puffy), Low-poly, Lithophane, Cut-out sign, Voxel / blocky. Each style has its own sliders (size, thickness, detail, smoothing and more).
+- **8 local styles**: 3D object, Box / building, Relief plaque, 3D figurine (puffy), Low-poly, Lithophane, Cut-out sign, Voxel / blocky. Each style has its own sliders (size, thickness, detail, smoothing and more).
+  - **Box / building** finds the flat faces in the AI depth (gradient clustering + plane fitting) and rebuilds them as perfect planes, so edges and ridges come out straight and crisp. In convex mode the outline is straightened too.
+  - Small images are upscaled before processing, so cut-out outlines stay smooth.
+- **Optional 360° models via an online service** (Meshy or Tripo): a complete model including the back and sides. This is the only feature that uploads anything: your image goes to the service you pick, using your own API key and credits. The key is kept only in your browser if you tick "remember". If a service blocks direct browser requests, deploy the tiny free proxy in `proxy/cloudflare-worker.js` and paste its URL under Advanced.
 - **Accepted inputs**: PNG, JPG, WebP, BMP, GIF, AVIF, SVG (or paste from the clipboard), plus 3D models: **STL, STEP/STP, IGES, BREP** (via OpenCascade WASM), **OBJ, 3MF, PLY, GLB/GLTF**
 - **Printer-aware settings**: about 40 printers (Bambu Lab, Prusa, Creality, Elegoo, Anycubic, QIDI, Sovol, Voron, UltiMaker, Artillery, or custom) × nozzle × filament (PLA, PETG, ABS, ASA, TPU, PA-CF…) × quality × purpose. The engine picks layer height, walls, infill, temperatures, speeds (capped by the hotend's volumetric flow), retraction, and supports and brim based on the overhangs and bed contact it measures on the model.
 - **One-click export per slicer**:

@@ -1,7 +1,7 @@
 // Turns an image (+ AI depth + AI mask) into a closed, printable triangle mesh.
 // All units are millimetres. Z is up; the model sits on Z = 0.
 import {
-  resample, luminance, blur, normalize, distanceTransform, makeField, equalizeDepth, textureDetail,
+  resample, luminance, blur, normalize, distanceTransform, makeField, equalizeDepth, textureDetail, convexHullMask,
 } from '../image/process.js';
 
 export const STYLES = [
@@ -18,6 +18,21 @@ export const STYLES = [
       { key: 'resolution', label: 'Detail (grid)', min: 60, max: 360, step: 10, value: 220 },
       { key: 'smoothing', label: 'Smoothing', min: 0, max: 6, step: 0.5, value: 1 },
       { key: 'mirror', label: 'Mirror depth to the back (full object, needs supports)', type: 'checkbox', value: false },
+    ],
+  },
+  {
+    id: 'box', name: 'Box / building', icon: '🏠',
+    desc: 'Finds the flat faces in the AI depth and rebuilds them as perfect planes, so edges come out straight and crisp. Best for boxes, packaging, furniture and buildings.',
+    needsDepth: true, needsMask: true,
+    params: [
+      { key: 'width', label: 'Width (mm)', min: 20, max: 250, step: 1, value: 80 },
+      { key: 'depthPct', label: 'Depth (% of width)', min: 5, max: 120, step: 5, value: 50 },
+      { key: 'faces', label: 'Number of faces to find', min: 1, max: 8, step: 1, value: 3 },
+      { key: 'base', label: 'Back plate thickness (mm)', min: 0.8, max: 10, step: 0.2, value: 2 },
+      { key: 'texture', label: 'Surface texture from photo (mm)', min: 0, max: 2, step: 0.1, value: 0 },
+      { key: 'resolution', label: 'Detail (grid)', min: 60, max: 360, step: 10, value: 200 },
+      { key: 'convex', label: 'Convex shape (box, crate, single block)', type: 'checkbox', value: true },
+      { key: 'straight', label: 'Straighten the outline', type: 'checkbox', value: true },
     ],
   },
   {
@@ -251,7 +266,167 @@ function applyContrast(v, c) {
   return Math.min(1, Math.max(0, 0.5 + Math.sign(x) * Math.pow(Math.abs(x) * 2, 1 / c) / 2));
 }
 
+
 // ---------------------------------------------------------------------------
+// Plane fitting for the box / building style.
+// Inverse depth (what Depth-Anything predicts) of a flat face is an affine
+// function of the image coordinates, so each face is exactly a plane
+// h = a*x + b*y + c in this space.
+
+function kmeans2(points, n, k, iters = 20) {
+  // points: Float32Array [x0,y0,x1,y1,...]; deterministic farthest-point init
+  const cent = [];
+  let mx = 0, my = 0;
+  for (let i = 0; i < n; i++) { mx += points[2 * i]; my += points[2 * i + 1]; }
+  mx /= n; my /= n;
+  let far = 0, best = -1;
+  for (let i = 0; i < n; i++) { const d = (points[2 * i] - mx) ** 2 + (points[2 * i + 1] - my) ** 2; if (d > best) { best = d; far = i; } }
+  cent.push([points[2 * far], points[2 * far + 1]]);
+  while (cent.length < k) {
+    let bi = 0, bd = -1;
+    for (let i = 0; i < n; i += 3) {
+      let dm = Infinity;
+      for (const c of cent) dm = Math.min(dm, (points[2 * i] - c[0]) ** 2 + (points[2 * i + 1] - c[1]) ** 2);
+      if (dm > bd) { bd = dm; bi = i; }
+    }
+    cent.push([points[2 * bi], points[2 * bi + 1]]);
+  }
+  const label = new Int32Array(n);
+  for (let it = 0; it < iters; it++) {
+    const sum = cent.map(() => [0, 0, 0]);
+    for (let i = 0; i < n; i++) {
+      let bl = 0, bd = Infinity;
+      for (let c = 0; c < k; c++) { const d = (points[2 * i] - cent[c][0]) ** 2 + (points[2 * i + 1] - cent[c][1]) ** 2; if (d < bd) { bd = d; bl = c; } }
+      label[i] = bl; sum[bl][0] += points[2 * i]; sum[bl][1] += points[2 * i + 1]; sum[bl][2]++;
+    }
+    for (let c = 0; c < k; c++) if (sum[c][2]) cent[c] = [sum[c][0] / sum[c][2], sum[c][1] / sum[c][2]];
+  }
+  return label;
+}
+
+/** Least-squares plane z = a x + b y + c, with one round of outlier rejection. */
+function fitPlane(xs, ys, zs) {
+  const solve = (use) => {
+    let sxx = 0, sxy = 0, syy = 0, sx = 0, sy = 0, sn = 0, sxz = 0, syz = 0, sz = 0;
+    for (let i = 0; i < xs.length; i++) {
+      if (use && !use[i]) continue;
+      const x = xs[i], y = ys[i], z = zs[i];
+      sxx += x * x; sxy += x * y; syy += y * y; sx += x; sy += y; sn++; sxz += x * z; syz += y * z; sz += z;
+    }
+    // 3x3 normal equations via Cramer's rule
+    const A = [[sxx, sxy, sx], [sxy, syy, sy], [sx, sy, sn]], B = [sxz, syz, sz];
+    const det = (m) => m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    const D = det(A);
+    if (Math.abs(D) < 1e-12) return [0, 0, sn ? sz / sn : 0];
+    const col = (j) => A.map((r, i) => r.map((v, jj) => (jj === j ? B[i] : v)));
+    return [det(col(0)) / D, det(col(1)) / D, det(col(2)) / D];
+  };
+  let pl = solve(null);
+  const res = zs.map((z, i) => Math.abs(z - (pl[0] * xs[i] + pl[1] * ys[i] + pl[2])));
+  const sorted = Array.from(res).sort((a, b) => a - b);
+  const cut = Math.max(1e-4, sorted[Math.floor(sorted.length * 0.7)] * 2);
+  const use = res.map((r) => r <= cut);
+  pl = solve(use);
+  return pl;
+}
+
+function boxHeights(cols, rows, inside, d, k, convex) {
+  // gradients of a smoothed copy → which face each cell belongs to
+  // masked (normalised) blur so the background never bleeds into the subject
+  const md = new Float32Array(d.length), mw = new Float32Array(d.length);
+  for (let i = 0; i < d.length; i++) { mw[i] = inside[i]; md[i] = inside[i] ? d[i] : 0; }
+  const bd = blur({ width: cols, height: rows, data: md }, 2, 2).data, bw = blur({ width: cols, height: rows, data: mw }, 2, 2).data;
+  const ds = new Float32Array(d.length);
+  for (let i = 0; i < d.length; i++) ds[i] = bw[i] > 1e-3 ? bd[i] / bw[i] : 0;
+  // stay away from the outline: depth there is blurred into the background
+  const dtIn = distanceTransform({ width: cols, height: rows, data: Float32Array.from(inside) }, 0.5).data;
+  const margin = Math.max(3, Math.round(Math.min(cols, rows) * 0.03));
+  const ids = [], pts = [];
+  for (let j = 2; j < rows - 2; j++) for (let i = 2; i < cols - 2; i++) {
+    const kk = j * cols + i;
+    if (!inside[kk] || dtIn[kk] < margin) continue;
+    ids.push(kk);
+    pts.push((ds[kk + 1] - ds[kk - 1]) * cols, (ds[kk + cols] - ds[kk - cols]) * cols);
+  }
+  if (ids.length < 20) return null;
+  {
+    // trim the most extreme 10% of gradients (creases, corners, noise) before clustering
+    const mx = [...pts.filter((_, i) => i % 2 === 0)].sort((a, b) => a - b)[ids.length >> 1];
+    const my = [...pts.filter((_, i) => i % 2 === 1)].sort((a, b) => a - b)[ids.length >> 1];
+    const dist = ids.map((_, i) => Math.hypot(pts[2 * i] - mx, pts[2 * i + 1] - my));
+    const cut = [...dist].sort((a, b) => a - b)[Math.floor(ids.length * 0.9)];
+    const keepIds = [], keepPts = [];
+    for (let i = 0; i < ids.length; i++) if (dist[i] <= cut) { keepIds.push(ids[i]); keepPts.push(pts[2 * i], pts[2 * i + 1]); }
+    ids.length = 0; ids.push(...keepIds); pts.length = 0; pts.push(...keepPts);
+  }
+  const n = ids.length;
+  const label = kmeans2(Float32Array.from(pts), n, Math.min(k, n));
+  // fit a plane per cluster on the raw depth (x, y normalised to 0..1)
+  const planes = [];
+  for (let c = 0; c < k; c++) {
+    const xs = [], ys = [], zs = [];
+    for (let i = 0; i < n; i++) if (label[i] === c) { const kk = ids[i]; xs.push((kk % cols) / cols); ys.push(Math.floor(kk / cols) / cols); zs.push(d[kk]); }
+    if (xs.length < Math.max(12, n * 0.03)) continue; // ignore tiny clusters (noise)
+    planes.push(fitPlane(xs, ys, zs));
+  }
+  const evalP = (pl, i, j) => pl[0] * (i / cols) + pl[1] * (j / cols) + pl[2];
+  if (convex && planes.length > 1) {
+    // A real face of a convex object is a supporting plane: it never dips below the
+    // observed surface. Drop planes that cut into it (noise, rim, shadows).
+    let range = 0, lo = Infinity, hi = -Infinity;
+    for (let i = 0; i < n; i++) { const v = d[ids[i]]; lo = Math.min(lo, v); hi = Math.max(hi, v); }
+    range = hi - lo || 1;
+    const tol = range * 0.06;
+    const scored = planes.map((pl) => {
+      let bad = 0;
+      for (let i = 0; i < n; i++) { const kk = ids[i]; if (evalP(pl, kk % cols, Math.floor(kk / cols)) < d[kk] - tol) bad++; }
+      return { pl, bad: bad / n };
+    });
+    const keep = scored.filter((x) => x.bad < 0.12).map((x) => x.pl);
+    planes.length = 0;
+    planes.push(...(keep.length ? keep : [scored.sort((a, b) => a.bad - b.bad)[0].pl]));
+  }
+  if (!planes.length) return null;
+  const h = new Float32Array(cols * rows);
+  const lab = new Int32Array(cols * rows).fill(-1);
+  for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) {
+    const kk = j * cols + i;
+    if (!inside[kk]) continue;
+    if (convex) {
+      // a convex solid's visible surface is the lower envelope of its face planes → crisp straight ridges
+      let v = Infinity;
+      for (const pl of planes) v = Math.min(v, evalP(pl, i, j));
+      h[kk] = v;
+    } else {
+      let bl = 0, be = Infinity;
+      for (let c = 0; c < planes.length; c++) { const e = Math.abs(d[kk] - evalP(planes[c], i, j)); if (e < be) { be = e; bl = c; } }
+      lab[kk] = bl;
+    }
+  }
+  if (!convex) {
+    // majority filter cleans ragged face borders
+    for (let pass = 0; pass < 2; pass++) {
+      const nl = Int32Array.from(lab);
+      for (let j = 1; j < rows - 1; j++) for (let i = 1; i < cols - 1; i++) {
+        const kk = j * cols + i;
+        if (lab[kk] < 0) continue;
+        const cnt = new Map();
+        for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) { const l = lab[kk + dj * cols + di]; if (l >= 0) cnt.set(l, (cnt.get(l) || 0) + 1); }
+        let bl = lab[kk], bc = 0;
+        for (const [l, c] of cnt) if (c > bc) { bc = c; bl = l; }
+        nl[kk] = bl;
+      }
+      lab.set(nl);
+    }
+    for (let kk = 0; kk < h.length; kk++) if (lab[kk] >= 0) { const i = kk % cols, j = Math.floor(kk / cols); h[kk] = evalP(planes[lab[kk]], i, j); }
+  }
+  // normalise to 0..1 over the subject
+  let mn = Infinity, mx = -Infinity;
+  for (let kk = 0; kk < h.length; kk++) if (inside[kk]) { mn = Math.min(mn, h[kk]); mx = Math.max(mx, h[kk]); }
+  const r = mx - mn || 1;
+  for (let kk = 0; kk < h.length; kk++) h[kk] = inside[kk] ? (h[kk] - mn) / r : 0;
+  return { h, faces: planes.length };
+}
 
 /**
  * @param {string} styleId
@@ -289,6 +464,33 @@ export function generateMesh(styleId, src, p) {
         top[k] = Math.max(p.base * 0.5, z);
       }
       return buildHeightfieldSolid({ cols, rows, cell, top, bottom, inside });
+    }
+
+    case 'box': {
+      const m0 = p.straight && p.convex ? convexHullMask(mask) : mask;
+      const cropped = cropToMask({ depth, lum: luminance(imageData) }, m0);
+      const cm = cropped.mask;
+      const { cols, rows } = gridSize(cm.width, cm.height, p.resolution);
+      const cell = p.width / (cols - 1);
+      const gm = resample(blur(cm, Math.max(0.5, (cm.width / cols) * 0.5), 1), cols, rows);
+      const inside = new Uint8Array(cols * rows);
+      for (let k = 0; k < inside.length; k++) inside[k] = gm.data[k] >= 0.5 ? 1 : 0;
+      const dRaw = resample(cropped.fields.depth || cropped.fields.lum, cols, rows);
+      const fit = boxHeights(cols, rows, inside, dRaw.data, p.faces, p.convex);
+      const hn = fit ? fit.h : equalizeDepth(dRaw, gm, 0).data;
+      let tex = null;
+      if (p.texture > 0) {
+        const l = cropped.fields.lum, low = blur(l, Math.max(2, l.width / 80), 2), hp = makeField(l.width, l.height);
+        for (let i = 0; i < hp.data.length; i++) hp.data[i] = Math.max(-1, Math.min(1, (l.data[i] - low.data[i]) * 4));
+        tex = resample(hp, cols, rows);
+      }
+      const depthMm = (p.width * p.depthPct) / 100;
+      const top = new Float32Array(cols * rows), bottom = new Float32Array(cols * rows);
+      for (let k = 0; k < top.length; k++) {
+        if (!inside[k]) continue;
+        top[k] = p.base + Math.max(0, hn[k] * depthMm + (tex ? tex.data[k] * p.texture * 0.5 : 0));
+      }
+      return buildHeightfieldSolid({ cols, rows, cell, top, bottom, inside, edgeField: gm.data });
     }
 
     case 'object': {

@@ -3,8 +3,12 @@
 
 export const IMAGE_EXTS = ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif', 'avif', 'svg', 'ico', 'tif', 'tiff', 'heic'];
 
-/** Load any browser-decodable image file into a canvas no larger than maxSide. */
-export async function loadImageFile(file, maxSide = 1024) {
+/**
+ * Load any browser-decodable image file into a canvas no larger than maxSide.
+ * Small images are upscaled (with high-quality smoothing) to at least minSide,
+ * so the cut-out and depth have enough pixels for smooth outlines.
+ */
+export async function loadImageFile(file, maxSide = 1024, minSide = 800) {
   const url = URL.createObjectURL(file);
   try {
     const img = new Image();
@@ -12,11 +16,14 @@ export async function loadImageFile(file, maxSide = 1024) {
     img.src = url;
     await img.decode();
     let w = img.naturalWidth || 512, h = img.naturalHeight || 512;
-    const s = Math.min(1, maxSide / Math.max(w, h));
+    const long = Math.max(w, h);
+    const s = long > maxSide ? maxSide / long : long < minSide ? minSide / long : 1;
     w = Math.max(1, Math.round(w * s)); h = Math.max(1, Math.round(h * s));
     const canvas = document.createElement('canvas');
     canvas.width = w; canvas.height = h;
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(img, 0, 0, w, h);
     const imageData = ctx.getImageData(0, 0, w, h);
     // Does it carry real transparency? (PNG/WebP cut-outs)
@@ -289,5 +296,40 @@ export function textureDetail(imageData, radius) {
   const low = blur(lum, Math.max(1, radius), 2);
   const out = makeField(lum.width, lum.height);
   for (let i = 0; i < out.data.length; i++) out.data[i] = Math.max(-1, Math.min(1, (lum.data[i] - low.data[i]) * 4));
+  return out;
+}
+
+/** Convex hull (monotone chain) of mask pixels → new mask with perfectly straight edges. */
+export function convexHullMask(mask, threshold = 0.5) {
+  const { width: w, height: h } = mask;
+  const pts = [];
+  for (let y = 0; y < h; y++) {
+    let first = -1, last = -1;
+    for (let x = 0; x < w; x++) if (mask.data[y * w + x] >= threshold) { if (first < 0) first = x; last = x; }
+    if (first >= 0) { pts.push([first, y], [last + 1, y], [first, y + 1], [last + 1, y + 1]); }
+  }
+  const out = makeField(w, h);
+  if (pts.length < 3) return out;
+  pts.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const lower = [], upper = [];
+  for (const p of pts) { while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop(); lower.push(p); }
+  for (let i = pts.length - 1; i >= 0; i--) { const p = pts[i]; while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop(); upper.push(p); }
+  const hull = lower.slice(0, -1).concat(upper.slice(0, -1));
+  // orientation-independent: the centroid is inside, so its edge-distance sign is "inside"
+  const sd = (px, py, i) => {
+    const a = hull[i], b = hull[(i + 1) % hull.length];
+    const ex = b[0] - a[0], ey = b[1] - a[1], len = Math.hypot(ex, ey) || 1;
+    return ((px - a[0]) * ey - (py - a[1]) * ex) / len;
+  };
+  let cx = 0, cy = 0;
+  for (const p of hull) { cx += p[0]; cy += p[1]; }
+  cx /= hull.length; cy /= hull.length;
+  const sign = sd(cx, cy, 0) >= 0 ? 1 : -1;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let minD = Infinity;
+    for (let i = 0; i < hull.length; i++) minD = Math.min(minD, sign * sd(x + 0.5, y + 0.5, i));
+    out.data[y * w + x] = Math.min(1, Math.max(0, minD + 0.5)); // anti-aliased edge
+  }
   return out;
 }
