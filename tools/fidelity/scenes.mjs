@@ -70,7 +70,7 @@ export function render(scene, N = 320, extent = 1.15, asPhoto = false) {
   if (asPhoto) return renderPhoto(scene, N, extent);
   const { sdf, color, albedo, obj, yaw, pitch } = scene;
   const h = new Float32Array(N * N).fill(NaN), mask = new Float32Array(N * N);
-  const photo = new Uint8ClampedArray(N * N * 4), alb = new Uint8ClampedArray(N * N * 3);
+  const photo = new Uint8ClampedArray(N * N * 4), alb = new Uint8ClampedArray(N * N * 3), hb = new Float32Array(N * N).fill(NaN);
   let probe = null; const toObj = view((x, y, z) => { probe = [x, y, z]; return 0; }, yaw, pitch);
   const L = (() => { const v = [-0.45, 0.6, 0.66]; const n = Math.hypot(...v); return v.map((c) => c / n); })();
   for (let py = 0; py < N; py++) for (let px = 0; px < N; px++) {
@@ -81,6 +81,7 @@ export function render(scene, N = 320, extent = 1.15, asPhoto = false) {
     let r = 245, g = 245, b = 242; // white studio background
     if (hit) {
       h[i] = z; mask[i] = 1;
+      { let zb = -3; for (let s2 = 0; s2 < 200 && zb < 3; s2++) { const d = sdf(x, y, zb); if (d < 1e-4) break; zb += Math.max(d, 1e-4); } hb[i] = zb; } // far side
       const e = 1e-3; const nx = sdf(x + e, y, z) - sdf(x - e, y, z), ny = sdf(x, y + e, z) - sdf(x, y - e, z), nz = sdf(x, y, z + e) - sdf(x, y, z - e);
       const nl = Math.hypot(nx, ny, nz) || 1;
       const lam = Math.max(0, (nx * L[0] + ny * L[1] + nz * L[2]) / nl);
@@ -92,7 +93,7 @@ export function render(scene, N = 320, extent = 1.15, asPhoto = false) {
     }
     photo.set([r, g, b, 255], i * 4);
   }
-  return { N, h, mask, photo, alb };
+  return { N, h, mask, photo, alb, hb };
 }
 
 /**
@@ -167,7 +168,7 @@ export function renderPhoto(scene, N = 320, extent = 1.15) {
     return -sp * d[1] + cp * z1 + 0 * x1;
   };
   const Lo = (() => { const v = [-0.5, 0.9, 0.55]; const n = Math.hypot(...v); return v.map((c) => c / n); })(); // light, object space
-  const h = new Float32Array(N * N).fill(NaN), mask = new Float32Array(N * N), photoPx = new Uint8ClampedArray(N * N * 4), alb = new Uint8ClampedArray(N * N * 3);
+  const h = new Float32Array(N * N).fill(NaN), mask = new Float32Array(N * N), photoPx = new Uint8ClampedArray(N * N * 4), alb = new Uint8ClampedArray(N * N * 3), hb = new Float32Array(N * N).fill(NaN);
   const march = (o, d, maxT, f) => { let t = 0; for (let s = 0; s < 220 && t < maxT; s++) { const v = f(o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t); if (v < 1e-4) return t; t += Math.max(v, 1e-4); } return -1; };
   const dir = toObj(0, 0, -1);
   let rnd = 7; const noise = () => ((rnd = (rnd * 16807) % 2147483647) / 2147483647 - 0.5);
@@ -194,6 +195,7 @@ export function renderPhoto(scene, N = 320, extent = 1.15) {
       let base;
       if (dObj <= Math.min(dFl, dW) + 1e-3) {
         h[i] = persp ? persp - t * (-toCam(rd)) : 3 - t; mask[i] = 1; // height = closeness to the camera
+        if (!persp) { const ob = toObj(x, y, -3), ib = [-rd[0], -rd[1], -rd[2]]; const tb = march(ob, ib, 12, obj); if (tb >= 0) hb[i] = -3 + tb; } // far side of the object
         base = albedo ? albedo(p[0], p[1], p[2], color) : color;
         alb.set(base, i * 3);
       } else if (dFl < dW) base = [196, 176, 150]; // wooden table
@@ -203,5 +205,5 @@ export function renderPhoto(scene, N = 320, extent = 1.15) {
     }
     photoPx.set([rgb[0], rgb[1], rgb[2], 255], i * 4);
   }
-  return { N, h, mask, photo: photoPx, alb };
+  return { N, h, mask, photo: photoPx, alb, hb };
 }

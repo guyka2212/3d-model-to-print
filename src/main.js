@@ -14,7 +14,8 @@ import {
 import { MODEL_EXTS, loadModelFile } from './io/importers.js';
 import { weld, toSTL, toOBJ, to3MF, buildSlicerPackage, settingsSheet, download, fmtTime } from './io/exporters.js';
 import { filamentPalette, hex, colorName } from './mesh/color.js';
-import { estimateDepth, removeBackground, detectDevice } from './ai/client.js';
+import { estimateDepth, removeBackground, detectDevice, embedImage } from './ai/client.js';
+import { classifyEmbedding, CLASSIFY_MODEL, PLANS, niceCat } from './ai/classify.js';
 import { PROVIDERS, cloudImageTo3D } from './cloud/providers.js';
 
 // Pseudo-style: full 360° model from an online service (not generated locally).
@@ -51,7 +52,7 @@ const prefs = JSON.parse(localStorage.getItem('printforge-prefs') || '{}');
 const savePrefs = () => localStorage.setItem('printforge-prefs', JSON.stringify({
   printer: $('printer').value, nozzle: $('nozzle').value, material: $('material').value,
   quality: $('quality').value, purpose: $('purpose').value, slicer: $('slicer').value,
-  aiQuality: $('aiQuality').value, custom: customValues(),
+  aiQuality: $('aiQuality').value, custom: customValues(), autoStyle: $('autoStyle').checked,
 }));
 
 const viewer = new Viewer($('viewer'));
@@ -95,6 +96,7 @@ fillSelect($('quality'), QUALITIES.map((q) => ({ label: q.name, value: q.id })),
 fillSelect($('purpose'), PURPOSES.map((q) => ({ label: q.name, value: q.id })), prefs.purpose || 'decorative');
 fillSelect($('slicer'), SLICERS.map((s) => ({ label: s.name, value: s.id })), prefs.slicer || 'bambu');
 if (prefs.aiQuality) $('aiQuality').value = prefs.aiQuality;
+if (prefs.autoStyle === false) $('autoStyle').checked = false;
 if (prefs.custom) { $('cbx').value = prefs.custom.x; $('cby').value = prefs.custom.y; $('cbz').value = prefs.custom.z; $('ckin').value = prefs.custom.kin; }
 
 function customValues() {
@@ -217,9 +219,37 @@ async function handleImage(file) {
   $('styleCard').classList.remove('hidden');
   $('transformStep').textContent = '3';
   $('empty').classList.add('hidden');
+  $('recog').classList.add('hidden');
+  if ($('autoStyle').checked) await recognise(img.blob);
   idle();
   await runGenerate();
 }
+
+// ------------------------------------------------------------------ object recognition → best style
+async function recognise(blob) {
+  try {
+    busy('Recognising the object…');
+    const { data } = await embedImage(blob, CLASSIFY_MODEL, (t, p) => busy(t, p));
+    const r = classifyEmbedding(data);
+    state.recog = r;
+    const plan = PLANS[r.cat];
+    const box = $('recog');
+    box.classList.remove('hidden');
+    if (!plan || r.conf < 0.35) {
+      box.innerHTML = `🧠 Not sure what this is (maybe ${r.label}), so the style stays as it is.`;
+      return;
+    }
+    state.style = plan.style;
+    state.params[plan.style] = { ...state.params[plan.style], ...plan.params };
+    renderStyles(); renderParams();
+    box.innerHTML = `🧠 Looks like <b>${r.label}</b> (${niceCat(r.cat)}, ${Math.round(r.conf * 100)}% sure): ${plan.why}. Not right? Pick another style below.`;
+  } catch (e) {
+    console.warn('recognition failed', e);
+    $('recog').classList.remove('hidden');
+    $('recog').textContent = "🧠 Couldn't run object recognition here, so the style stays as it is.";
+  }
+}
+$('autoStyle').onchange = () => { savePrefs(); if ($('autoStyle').checked && state.image) recognise(state.image.blob).then(() => { idle(); runGenerate(); }); };
 
 async function handleModel(file) {
   busy(`Loading ${file.name}…`);

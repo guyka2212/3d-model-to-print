@@ -1,7 +1,7 @@
 // Runs the AI models off the main thread so the page stays responsive.
 // Everything executes locally in the browser: WebGPU when available, WASM otherwise.
 // Model weights are downloaded once from the Hugging Face Hub and cached by the browser.
-import { pipeline, env, RawImage } from '@huggingface/transformers';
+import { pipeline, env, RawImage, AutoProcessor, CLIPVisionModelWithProjection } from '@huggingface/transformers';
 
 env.allowLocalModels = false;
 env.useBrowserCache = true;
@@ -109,11 +109,45 @@ async function runBackground({ id, blob }) {
   throw lastErr || new Error('No background removal model could be loaded');
 }
 
+// Object recognition: MobileCLIP's image half (~23 MB in fp16). The text half is pre-computed
+// into labels.json. Its 8-bit versions are broken (garbage embeddings), so fp16 / fp32 only.
+let clipPromise = null;
+async function loadClip(model, id) {
+  if (!clipPromise) {
+    clipPromise = (async () => {
+      const { device, fp16 } = await pickDevice();
+      const attempts = device === 'webgpu'
+        ? [{ device: 'webgpu', dtype: fp16 ? 'fp16' : 'fp32' }, { device: 'wasm', dtype: 'fp16' }, { device: 'wasm', dtype: 'fp32' }]
+        : [{ device: 'wasm', dtype: 'fp16' }, { device: 'wasm', dtype: 'fp32' }];
+      const processor = await AutoProcessor.from_pretrained(model);
+      let lastErr;
+      for (const opts of attempts) {
+        try {
+          const m = await CLIPVisionModelWithProjection.from_pretrained(model, { ...opts, progress_callback: progressCallback(id, 'object recognition') });
+          return { processor, m, device: opts.device };
+        } catch (e) { lastErr = e; }
+      }
+      throw lastErr;
+    })();
+    clipPromise.catch(() => { clipPromise = null; });
+  }
+  return clipPromise;
+}
+
+async function runClassify({ id, blob, model }) {
+  const { processor, m, device } = await loadClip(model, id);
+  self.postMessage({ id, type: 'progress', label: `Recognising the object (${device.toUpperCase()})…`, progress: -1 });
+  const out = await m(await processor(await toRawImage(blob)));
+  const data = Float32Array.from(out.image_embeds.data);
+  self.postMessage({ id, type: 'result', result: { data, device } }, [data.buffer]);
+}
+
 self.onmessage = async (ev) => {
   const msg = ev.data;
   try {
     if (msg.type === 'depth') await runDepth(msg);
     else if (msg.type === 'background') await runBackground(msg);
+    else if (msg.type === 'classify') await runClassify(msg);
     else if (msg.type === 'device') self.postMessage({ id: msg.id, type: 'result', result: await pickDevice() });
   } catch (e) {
     self.postMessage({ id: msg.id, type: 'error', error: String(e?.message || e) });

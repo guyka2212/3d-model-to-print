@@ -34,6 +34,7 @@
           <figure><img id="pvDepth" alt="" /><figcaption>AI depth</figcaption></figure>
         </div>
         <div id="fileInfo" class="muted small"></div>
+        <div id="recog" class="recog hidden"></div>
       </section>
 
       <!-- 2. STYLE (images only) -->
@@ -41,6 +42,7 @@
         <h2><span class="step">2</span> Choose a style</h2>
         <div id="styles" class="styles"></div>
         <p id="styleDesc" class="muted small"></p>
+        <label class="check small"><input type="checkbox" id="autoStyle" checked /> 🧠 Recognise what is in the photo and pick the best style for it</label>
         <div class="row2" id="aiRow">
           <label>AI depth model
             <select id="aiQuality">

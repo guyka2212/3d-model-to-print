@@ -12,6 +12,7 @@ Nothing is uploaded to a server. Images, models and AI inference all stay on the
   - Depth estimation: Depth-Anything V2 (Small or Base)
   - Background removal: RMBG-1.4, falling back to ISNet, then MODNet
   - If the models can't load (offline, blocked), it falls back to a brightness-based depth estimate and a colour-key cut-out, so it always works
+- **Object recognition picks the best build**: a small zero-shot image model (MobileCLIP-S0, ~23 MB, also in the browser) recognises what the photo shows: a box, building, round object (helmet, ball, fruit), bottle or cup, ring shape, person, animal, toy, vehicle, shoe, gadget, tool, furniture, plant, face, flat artwork or a whole scene. It then chooses the style and settings that the fidelity tests found best for that kind of thing. Boxes are rebuilt as real 3D boxes. Faces and scenes become relief plaques, and flat artwork a cut-out sign. Round and organic things become full 3D objects with a back: the hidden side is rounded, about as thick as the part is wide (deeper for ball-like things), and the front curves down to meet it at the outline. It can be switched off ("Recognise what is in the photo…").
 - **8 local styles**: 3D object, Box / building, Relief plaque, 3D figurine (puffy), Low-poly, Lithophane, Cut-out sign, Voxel / blocky. Each style has its own sliders (size, thickness, detail, smoothing and more).
   - **Box / building** finds the flat faces in the AI depth (gradient clustering + plane fitting) and rebuilds them as perfect planes, so edges and ridges come out straight and crisp. In convex mode the outline is straightened too.
   - **Rebuild as a real 3D box** (on by default): when the photo shows 2–3 sides of a box, it works out the box's true depth from how the faces meet at right angles (or from the hexagon outline), and builds a complete cuboid that stands on its bottom face, not a one-sided relief. In "3D object", a box-like photo shows a hint to switch to this style.
@@ -54,7 +55,8 @@ AI model weights (about 50–200 MB) download from the Hugging Face Hub the firs
 
 `tools/fidelity/` checks how close the 3D model is to the photographed object, over 12 test objects (box, carton, can, cone, donut, mug, figure, mushroom, car, house…), several of them painted in more than one colour:
 
-- `npm run fidelity` renders each object with known geometry, simulates the AI's depth and mask, builds the mesh and reports outline IoU, shape error, rim error, surface-normal error and colour error (against the object's true, unlit colours). Add `--png` to write side-by-side images to `tools/fidelity/out/`.
+- `npm run fidelity` renders each object with known geometry, simulates the AI's depth and mask, builds the mesh and reports outline IoU, shape error, rim error, surface-normal error colour error (against the object's true, unlit colours) and a whole-object volume score (front and back depth against the real object's). `--auto` builds each test object the way recognition would.
+- `NODE_USE_ENV_PROXY=1 node tools/classify/make-labels.mjs` rebuilds the recogniser's label embeddings (`src/ai/labels.json`); `node tools/classify/test.mjs photo.jpg …` shows what it recognises in your own photos. Add `--png` to write side-by-side images to `tools/fidelity/out/`.
 - To test with the **real** in-browser AI: `node tools/fidelity/make-photos.mjs`, then `npm run build && npx vite preview --port 4173` and `node tools/fidelity/real-ai.cjs` (downloads the models from Hugging Face), then `PF_REAL=tools/fidelity/real npm run fidelity`.
 
 ## Project layout

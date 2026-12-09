@@ -13,8 +13,12 @@ import { execFileSync } from 'node:child_process';
 import { SCENES, render, fakeAIDepth, fakeAIMask } from './scenes.mjs';
 import { generateMesh, defaultParams } from '../../src/mesh/generate.js';
 import { resample } from '../../src/image/process.js';
+import { PLANS } from '../../src/ai/classify.js';
+// what the recogniser says each test photo shows (tools/classify/test.mjs on the real/photos renders)
+const SEEN = { sphere: 'round', box: 'box', carton: 'box', cartonP: 'box', can: 'cylinder', cone: 'round', donut: 'ring', figure: 'person', mushroom: 'plant', car: 'vehicle', house: 'building', mug: 'cylinder' };
 
 const args = process.argv.slice(2);
+const AUTO = args.includes('--auto');
 const only = args.find((a) => !a.startsWith('--'));
 const styleArg = (args.find((a) => a.startsWith('--style=')) || '').slice(8);
 const png = args.includes('--png');
@@ -28,7 +32,7 @@ function rasterise(positions, res, colors = null) {
   let x1 = -Infinity, y1 = -Infinity;
   for (let i = 0; i < positions.length; i += 3) { x1 = Math.max(x1, positions[i]); y1 = Math.max(y1, positions[i + 1]); }
   const gw = Math.ceil(x1 / res) + 2, gh = Math.ceil(y1 / res) + 2;
-  const z = new Float32Array(gw * gh).fill(-1), col = colors ? new Float32Array(gw * gh * 3) : null;
+  const z = new Float32Array(gw * gh).fill(-1), zlo = new Float32Array(gw * gh).fill(1e9), col = colors ? new Float32Array(gw * gh * 3) : null;
   for (let t = 0; t < positions.length; t += 9) {
     const ax = positions[t] / res, ay = positions[t + 1] / res, az = positions[t + 2];
     const bx = positions[t + 3] / res, by = positions[t + 4] / res, bz = positions[t + 5];
@@ -41,10 +45,11 @@ function rasterise(positions, res, colors = null) {
         const w1 = ((by - cy) * (px - cx) + (cx - bx) * (py - cy)) / den, w2 = ((cy - ay) * (px - cx) + (ax - cx) * (py - cy)) / den, w3 = 1 - w1 - w2;
         if (w1 < -1e-6 || w2 < -1e-6 || w3 < -1e-6) continue;
         const zz = w1 * az + w2 * bz + w3 * cz;
+        if (zz < zlo[y * gw + x]) zlo[y * gw + x] = zz;
         if (zz > z[y * gw + x]) { z[y * gw + x] = zz; if (col) for (let q = 0; q < 3; q++) col[(y * gw + x) * 3 + q] = w1 * colors[t + q] + w2 * colors[t + 3 + q] + w3 * colors[t + 6 + q]; }
       }
   }
-  return { gw, gh, z, col };
+  return { gw, gh, z, zlo, col };
 }
 
 function shade(hmm, ok, gw, gh, res, color) {
@@ -72,6 +77,7 @@ function evaluate(name, style, pOverride = JSON.parse(process.env.PF_P || "{}"))
     const msk = new Float32Array(NN * NN), hh = new Float32Array(NN * NN).fill(NaN);
     for (let i = 0; i < gth.length; i++) if (gth[i] > -1e8) { msk[i] = 1; hh[i] = gth[i]; }
     gt = { N: NN, h: hh, mask: msk, photo: new Uint8ClampedArray(readFileSync(`${REAL}/photos/${name}.rgba`).buffer.slice(0)), alb: existsSync(`${REAL}/photos/${name}.alb`) ? new Uint8ClampedArray(readFileSync(`${REAL}/photos/${name}.alb`).buffer.slice(0)) : null };
+    if (existsSync(`${REAL}/photos/${name}.gtb`)) { const b = new Float32Array(readFileSync(`${REAL}/photos/${name}.gtb`).buffer.slice(0)); gt.hb = b.map((v) => (v < -1e8 ? NaN : v)); }
     const f32 = (file) => new Float32Array(readFileSync(file).buffer.slice(0));
     depth = resample({ width: j.dw, height: j.dh, data: f32(`${REAL}/ai/${name}_${REALQ}.depth`) }, NN, NN).data;
     mask = resample({ width: j.mw, height: j.mh, data: f32(`${REAL}/ai/${name}_ai.mask`) }, NN, NN).data;
@@ -102,10 +108,10 @@ function evaluate(name, style, pOverride = JSON.parse(process.env.PF_P || "{}"))
   x0 = Math.max(0, x0 - 4); y0 = Math.max(0, y0 - 4); x1 = Math.min(N - 1, x1 + 4); y1 = Math.min(N - 1, y1 + 4);
   const cw = x1 - x0 + 1, ch = y1 - y0 + 1;
   const res = p.width / 160;
-  const { gw, gh, z, col } = rasterise(positions, res, colorsX);
+  const { gw, gh, z, zlo, col } = rasterise(positions, res, colorsX);
   const mmPerPx = p.width / (cw - 1);
   // sample ground truth on the raster grid
-  const gtz = new Float32Array(gw * gh).fill(NaN), gin = new Uint8Array(gw * gh), gpx = new Int32Array(gw * gh).fill(-1);
+  const gtb = new Float32Array(gw * gh).fill(NaN), gtz = new Float32Array(gw * gh).fill(NaN), gin = new Uint8Array(gw * gh), gpx = new Int32Array(gw * gh).fill(-1);
   let gmin = Infinity;
   for (let i = 0; i < N * N; i++) if (gt.mask[i]) gmin = Math.min(gmin, gt.h[i]);
   const extentMm = (2 * 1.15 / N) / mmPerPx; // scene units per px → mm conversion factor
@@ -113,7 +119,7 @@ function evaluate(name, style, pOverride = JSON.parse(process.env.PF_P || "{}"))
     const px = Math.round(x0 + ((x + 0.5) * res) / mmPerPx), py = Math.round(y0 + (ch - 1) - ((y + 0.5) * res) / mmPerPx);
     if (px < 0 || py < 0 || px >= N || py >= N) continue;
     const i = py * N + px;
-    if (gt.mask[i]) { gin[y * gw + x] = 1; gtz[y * gw + x] = (gt.h[i] - gmin) / extentMm; gpx[y * gw + x] = i; } // mm at true scale
+    if (gt.mask[i]) { gin[y * gw + x] = 1; gtz[y * gw + x] = (gt.h[i] - gmin) / extentMm; gpx[y * gw + x] = i; if (gt.hb && !Number.isNaN(gt.hb[i])) gtb[y * gw + x] = (gt.hb[i] - gmin) / extentMm; } // mm at true scale
   }
   // footprint IoU
   let I = 0, Un = 0;
@@ -154,11 +160,22 @@ function evaluate(name, style, pOverride = JSON.parse(process.env.PF_P || "{}"))
     const gain = sbb > 0 ? sab / sbb : 1;
     for (const k of use) for (let q = 0; q < 3; q++) { ce += Math.abs(Math.min(255, col[k * 3 + q] * 255 * gain) - gt.alb[gpx[k] * 3 + q]); nc++; }
   }
+  // whole-object volume: per pixel, the solid spans [back, front]; IoU of those spans, with the
+  // same depth fit as the front (so a flat-backed relief is judged against the real thickness)
+  let vI = 0, vU = 0;
+  if (gt.hb) for (let k = 0; k < z.length; k++) {
+    const a = gin[k] && !Number.isNaN(gtb[k]), b = z[k] > 0;
+    if (!a && !b) continue;
+    const gf = a ? gtz[k] : 0, gb = a ? gtb[k] : 0, mf = b ? s * z[k] + c : 0, mb = b ? s * zlo[k] + c : 0;
+    const lenG = a ? Math.max(0, gf - gb) : 0, lenM = b ? Math.max(0, Math.abs(mf - mb)) : 0;
+    const inter = a && b ? Math.max(0, Math.min(gf, Math.max(mf, mb)) - Math.max(gb, Math.min(mf, mb))) : 0;
+    vI += inter; vU += lenG + lenM - inter;
+  }
   // depth scale from defaults: true depth range vs model's
   let zmn = Infinity, zmx = -Infinity; for (const k of both) { zmn = Math.min(zmn, z[k]); zmx = Math.max(zmx, z[k]); }
   const r = {
     scene: name, style, iou: I / Un, shape: Math.sqrt(e2 / n) / R * 100, rim: Math.sqrt(er2 / Math.max(1, nr)) / R * 100,
-    normal: ang / Math.max(1, na), color: nc ? ce / nc : NaN, depthRatio: (zmx - zmn) / R, tris: positions.length / 9, ms,
+    normal: ang / Math.max(1, na), color: nc ? ce / nc : NaN, vol: vU > 0 ? vI / vU : NaN, depthRatio: (zmx - zmn) / R, tris: positions.length / 9, ms,
   };
   if (png) {
     const okG = new Uint8Array(z.length); for (let k = 0; k < z.length; k++) okG[k] = gin[k];
@@ -186,11 +203,14 @@ function evaluate(name, style, pOverride = JSON.parse(process.env.PF_P || "{}"))
 
 const names = (only ? only.split(',') : Object.keys(SCENES)).filter((nm) => !REAL || existsSync(`${REAL}/ai/${nm}_${REALQ}.json`));
 const rows = [];
-for (const nm of names) for (const st of styleArg ? [styleArg] : SCENES[nm].style) rows.push(evaluate(nm, st));
+for (const nm of names) {
+  if (AUTO) { const plan = PLANS[SEEN[nm]]; rows.push(evaluate(nm, plan.style, { ...plan.params, ...JSON.parse(process.env.PF_P || '{}') })); continue; }
+  for (const st of styleArg ? [styleArg] : SCENES[nm].style) rows.push(evaluate(nm, st));
+}
 const f = (v, d = 1) => v.toFixed(d).padStart(6);
-console.log('scene     style      IoU%   shape%  rim%   normal°  depthRatio colourErr');
-for (const r of rows) console.log(r.cuboid ? `${r.scene.padEnd(9)} ${r.style.padEnd(9)}  full 3D box, ${r.cuboid}` : `${r.scene.padEnd(9)} ${r.style.padEnd(9)} ${f(r.iou * 100)} ${f(r.shape)} ${f(r.rim)} ${f(r.normal)}   ${f(r.depthRatio, 2)}  ${f(r.color)}`);
+console.log('scene     style      IoU%   shape%  rim%   normal°  depthRatio colourErr volIoU%');
+for (const r of rows) console.log(r.cuboid ? `${r.scene.padEnd(9)} ${r.style.padEnd(9)}  full 3D box, ${r.cuboid}` : `${r.scene.padEnd(9)} ${r.style.padEnd(9)} ${f(r.iou * 100)} ${f(r.shape)} ${f(r.rim)} ${f(r.normal)}   ${f(r.depthRatio, 2)}  ${f(r.color)}  ${f(r.vol * 100)}`);
 const scored = rows.filter((r) => !r.cuboid);
 const avg = (k) => scored.reduce((a, r) => a + r[k], 0) / Math.max(1, scored.length);
-console.log(`AVERAGE             ${f(avg('iou') * 100)} ${f(avg('shape'))} ${f(avg('rim'))} ${f(avg('normal'))}           ${f(avg('color'))}`);
+console.log(`AVERAGE             ${f(avg('iou') * 100)} ${f(avg('shape'))} ${f(avg('rim'))} ${f(avg('normal'))}           ${f(avg('color'))}  ${f(avg('vol') * 100)}`);
 writeFileSync(OUT + 'last.json', JSON.stringify(rows, null, 1));

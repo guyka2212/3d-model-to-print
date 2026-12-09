@@ -41,6 +41,11 @@ export function removeBackground(blob, onProgress) {
   return call('background', { blob }, onProgress);
 }
 
+/** @returns {Promise<{data: Float32Array, device: string}>} the image embedding */
+export function embedImage(blob, model, onProgress) {
+  return call('classify', { blob, model }, onProgress);
+}
+
 export function detectDevice() {
   return call('device');
 }

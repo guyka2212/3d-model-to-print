@@ -19,7 +19,10 @@ export const STYLES = [
       { key: 'texture', label: 'Surface texture from photo (mm)', min: 0, max: 2, step: 0.1, value: 0.4 },
       { key: 'resolution', label: 'Detail (grid)', min: 60, max: 360, step: 10, value: 220 },
       { key: 'smoothing', label: 'Smoothing', min: 0, max: 6, step: 0.5, value: 2 },
-      { key: 'mirror', label: 'Mirror depth to the back (full object, needs supports)', type: 'checkbox', value: false },
+      { key: 'mirror', label: 'Build the back too (full object, needs supports)', type: 'checkbox', value: false },
+      { key: 'backScale', label: 'Back thickness (when building the back)', min: 0.2, max: 2.5, step: 0.1, value: 0.7 },
+      { key: 'roundBack', label: 'Back shape: copy of the front ↔ rounded', min: 0, max: 1, step: 0.1, value: 1 },
+      { key: 'taper', label: 'Round off the edge where front meets back', min: 0, max: 1, step: 0.05, value: 0.3 },
     ],
   },
   {
@@ -166,6 +169,7 @@ export function buildHeightfieldSolid({ cols, rows, cell, top, bottom, inside, e
   const pos = [];
   const idx = [];
   const topId = new Int32Array(cols * rows).fill(-1);
+  const hidden = []; // back and wall vertices: the camera never saw them
   const botId = new Int32Array(cols * rows).fill(-1);
   // Optional sub-cell outline smoothing: boundary points slide onto the 0.5
   // iso-line of the (blurred) mask, which removes the pixel staircase.
@@ -203,7 +207,7 @@ export function buildHeightfieldSolid({ cols, rows, cell, top, bottom, inside, e
   };
   const vBot = (i, j) => {
     const k = j * cols + i;
-    if (botId[k] < 0) { botId[k] = pos.length / 3; pos.push(X(i, j), Y(j, i), bottom[k]); }
+    if (botId[k] < 0) { botId[k] = pos.length / 3; pos.push(X(i, j), Y(j, i), bottom[k]); hidden.push(botId[k]); }
     return botId[k];
   };
   const solid = new Uint8Array((cols - 1) * (rows - 1));
@@ -218,6 +222,7 @@ export function buildHeightfieldSolid({ cols, rows, cell, top, bottom, inside, e
     const kp = pj * cols + pi, kq = qj * cols + qi;
     const b = pos.length / 3;
     pos.push(X(pi, pj), Y(pj, pi), bottom[kp], X(qi, qj), Y(qj, qi), bottom[kq], X(qi, qj), Y(qj, qi), top[kq], X(pi, pj), Y(pj, pi), top[kp]);
+    hidden.push(b, b + 1, b + 2, b + 3);
     idx.push(b, b + 1, b + 2, b, b + 2, b + 3);
   };
 
@@ -237,7 +242,7 @@ export function buildHeightfieldSolid({ cols, rows, cell, top, bottom, inside, e
     if (!isSolid(i, j - 1)) wall(i + 1, j, i, j);
     if (!isSolid(i - 1, j)) wall(i, j, i, j + 1);
   }
-  return { positions: new Float32Array(pos), indices: new Uint32Array(idx) };
+  return { positions: new Float32Array(pos), indices: new Uint32Array(idx), hidden: new Uint32Array(hidden) };
 }
 
 /** Blocky columns. heights[k] = 0 means empty. */
@@ -775,6 +780,25 @@ export function generateMesh(styleId, src, p) {
   if (!out.colors && ctx.colorMap) {
     const { rgb, cols, rows, cell } = ctx.colorMap;
     out.colors = colorHeightfield(out.positions, gridSampler(rgb, cols, rows), rows, cell);
+    if (out.hidden && out.hidden.length) {
+      // sides the camera never saw get softened colours: a projected photo would streak there
+      const r = Math.max(2, Math.min(rgb[0].width, rgb[0].height) * 0.03);
+      const soft = colorHeightfield(out.positions, gridSampler(rgb.map((f) => blur(f, r, 2)), cols, rows), rows, cell);
+      // per-vertex facing (normal's z): facing the camera keeps the sharp photo, steep and
+      // hidden surfaces fade to the softened colours
+      const P = out.positions, I = out.indices, nz = new Float32Array(P.length / 3), nl = new Float32Array(P.length / 3);
+      for (let t = 0; t < I.length; t += 3) {
+        const a = I[t] * 3, b = I[t + 1] * 3, c = I[t + 2] * 3;
+        const ux = P[b] - P[a], uy = P[b + 1] - P[a + 1], uz = P[b + 2] - P[a + 2], vx = P[c] - P[a], vy = P[c + 1] - P[a + 1], vz = P[c + 2] - P[a + 2];
+        const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, z = ux * vy - uy * vx, l = Math.hypot(nx, ny, z);
+        for (const v of [I[t], I[t + 1], I[t + 2]]) { nz[v] += z; nl[v] += l; }
+      }
+      const isHidden = new Uint8Array(P.length / 3); for (const v of out.hidden) isHidden[v] = 1;
+      for (let v = 0; v < nz.length; v++) {
+        const f = isHidden[v] ? 0 : Math.min(1, Math.max(0, (nz[v] / Math.max(1e-9, nl[v]) - 0.25) / 0.45));
+        for (let q = 0; q < 3; q++) out.colors[v * 3 + q] = f * out.colors[v * 3 + q] + (1 - f) * soft[v * 3 + q];
+      }
+    }
   }
   return out;
 }
@@ -931,13 +955,27 @@ function generateMeshInner(styleId, src, p, ctx) {
       const top = new Float32Array(cols * rows);
       const bottom = new Float32Array(cols * rows);
       const inside = new Uint8Array(cols * rows);
+      // full object: the back is a blend of the front's mirror image and a rounded "inflated"
+      // shape of the outline, √(2φ) with ∇²φ = −1: a part is about as thick as it is wide
+      // there (a tube gets a round cross-section), so the hidden side gets a real-world scale
+      const dome = p.mirror && (p.roundBack ?? 0) > 0 ? inflate(gm.data, cols, rows) : null;
+      const rb = dome ? p.roundBack : 0;
+      let taperMm = 0;
+      if (dome && (p.taper ?? 0) > 0) { let mx = 0; for (const v of dome) if (v > mx) mx = v; taperMm = p.taper * mx * cell; }
       for (let k = 0; k < top.length; k++) {
         if (gm.data[k] < 0.5) continue;
         inside[k] = 1;
         let h = gd.data[k] * depthMm + (tex ? tex.data[k] * p.texture * 0.5 : 0);
         h = Math.max(0, h);
         top[k] = p.base + h;
-        bottom[k] = p.mirror ? -h : 0;
+        bottom[k] = p.mirror ? -(p.backScale ?? 1) * ((1 - rb) * h + (dome ? rb * dome[k] * cell : 0)) : 0;
+        if (dome && taperMm > 0) {
+          // round objects: front and back meet at the outline (no straight wall around the edge)
+          const e = Math.min(1, (dome[k] * cell) / taperMm);
+          const t = Math.sqrt(e * (2 - e)); // quarter circle
+          const mid = bottom[k] * 0.5;
+          top[k] = mid + (top[k] - mid) * t;
+        }
       }
       if (p.mirror) {
         let minZ = 0;
