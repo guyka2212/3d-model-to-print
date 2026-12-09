@@ -5,7 +5,7 @@ import { PRINTERS, NOZZLES, getPrinter } from './data/printers.js';
 import { MATERIALS, getMaterial } from './data/materials.js';
 import { SLICERS, getSlicer } from './data/slicers.js';
 import { QUALITIES, PURPOSES, recommend, settingsTable } from './settings/recommend.js';
-import { STYLES, defaultParams, generateMesh } from './mesh/generate.js';
+import { STYLES, defaultParams, generateMesh, looksLikeBox } from './mesh/generate.js';
 import { analyzeGeometry } from './mesh/analyze.js';
 import {
   loadImageFile, canvasToBlob, alphaField, heuristicMask, heuristicDepth, cleanMask, fieldToDataURL,
@@ -203,6 +203,7 @@ async function handleImage(file) {
   state.image = img;
   state.depthCache.clear();
   state.maskCache.clear();
+  state._boxHint = false;
   state.cloudGeom = null;
   state.base = null;
   state.rotation.identity();
@@ -306,7 +307,13 @@ async function runGenerate({ cloudRequest = false } = {}) {
     busy('Building the 3D mesh…');
     await nextFrame();
     const t0 = performance.now();
-    const { positions, indices } = generateMesh(style.id, { imageData: state.image.imageData, depth, mask }, p);
+    const { positions, indices, cuboid } = generateMesh(style.id, { imageData: state.image.imageData, depth, mask }, p);
+    if (cuboid) toast(`Rebuilt as a full 3D box: ${cuboid.size.map((v) => v.toFixed(0)).join(' × ')} mm.`);
+    else if (style.id === 'box' && p.solid3d && p.convex) toast("Couldn't see 2–3 clear sides of a box, so a relief of the visible side was made instead.", true);
+    if (style.id === 'object' && !state._boxHint && mask && looksLikeBox(mask)) {
+      state._boxHint = true;
+      toast('This looks like a box. Try the "Box / building" style to rebuild it as a real 3D box.', false, 8000);
+    }
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(positions, 3));
     g.setIndex(new THREE.BufferAttribute(indices, 1));

@@ -8,16 +8,19 @@
 //   PF_SHIFT=-2 / 2 (AI mask tighter / looser than the depth edge, px)
 //   PF_FLOOR=1 (object standing on a table)  PF_N=640 (image size)  PF_P='{"detail":1}' (style params)
 // --png writes ground truth | model shaded side by side to tools/fidelity/out/ (needs Python + Pillow).
-import { writeFileSync } from 'node:fs';
+import { writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { SCENES, render, fakeAIDepth, fakeAIMask } from './scenes.mjs';
 import { generateMesh, defaultParams } from '../../src/mesh/generate.js';
+import { resample } from '../../src/image/process.js';
 
 const args = process.argv.slice(2);
 const only = args.find((a) => !a.startsWith('--'));
 const styleArg = (args.find((a) => a.startsWith('--style=')) || '').slice(8);
 const png = args.includes('--png');
-const N = +(process.env.PF_N || 320);
+const N0 = +(process.env.PF_N || 320);
+if (process.env.PF_SMO) globalThis.__PF_SMO = +process.env.PF_SMO;
+const REAL = process.env.PF_REAL || '', REALQ = process.env.PF_REALQ || 'best';
 const OUT = new URL('./out/', import.meta.url).pathname;
 execFileSync('mkdir', ['-p', OUT]);
 
@@ -60,8 +63,24 @@ function shade(hmm, ok, gw, gh, res, color) {
 
 function evaluate(name, style, pOverride = JSON.parse(process.env.PF_P || "{}")) {
   const sc = SCENES[name];
-  const gt = render(sc, N);
-  const depth = fakeAIDepth(gt, { blurPct: +(process.env.PF_FAKEBLUR || 0.012), floor: !!process.env.PF_FLOOR, passes: +(process.env.PF_PASSES || 2) }), mask = fakeAIMask(gt, +(process.env.PF_SHIFT || 0));
+  let gt, depth, mask;
+  if (REAL) {
+    // real AI output saved by tools/fidelity/real-ai.cjs for photo-like renders
+    const j = JSON.parse(readFileSync(`${REAL}/ai/${name}_${REALQ}.json`, 'utf8'));
+    const NN = Math.round(Math.sqrt(readFileSync(`${REAL}/photos/${name}.gt`).length / 4));
+    const gth = new Float32Array(readFileSync(`${REAL}/photos/${name}.gt`).buffer.slice(0));
+    const msk = new Float32Array(NN * NN), hh = new Float32Array(NN * NN).fill(NaN);
+    for (let i = 0; i < gth.length; i++) if (gth[i] > -1e8) { msk[i] = 1; hh[i] = gth[i]; }
+    gt = { N: NN, h: hh, mask: msk, photo: new Uint8ClampedArray(readFileSync(`${REAL}/photos/${name}.rgba`).buffer.slice(0)) };
+    const f32 = (file) => new Float32Array(readFileSync(file).buffer.slice(0));
+    depth = resample({ width: j.dw, height: j.dh, data: f32(`${REAL}/ai/${name}_${REALQ}.depth`) }, NN, NN).data;
+    mask = resample({ width: j.mw, height: j.mh, data: f32(`${REAL}/ai/${name}_ai.mask`) }, NN, NN).data;
+  } else {
+    gt = render(sc, N0);
+    depth = fakeAIDepth(gt, { blurPct: +(process.env.PF_FAKEBLUR || 0.012), floor: !!process.env.PF_FLOOR, passes: +(process.env.PF_PASSES || 2) });
+    mask = fakeAIMask(gt, +(process.env.PF_SHIFT || 0));
+  }
+  const N = gt.N;
   const src = { imageData: { width: N, height: N, data: gt.photo }, depth: { width: N, height: N, data: depth }, mask: { width: N, height: N, data: mask } };
   const p = { ...defaultParams(style), ...pOverride };
   const t0 = Date.now();
@@ -69,9 +88,15 @@ function evaluate(name, style, pOverride = JSON.parse(process.env.PF_P || "{}"))
   const positions = new Float32Array(gmesh.indices.length * 3);
   for (let t = 0; t < gmesh.indices.length; t++) positions.set(gmesh.positions.subarray(gmesh.indices[t] * 3, gmesh.indices[t] * 3 + 3), t * 3);
   const ms = Date.now() - t0;
-  // crop box exactly as generate.js does (pad 4)
+  if (gmesh.cuboid) {
+    // box mode rebuilt a whole cuboid: a front-view comparison doesn't apply, report its proportions
+    const z = gmesh.cuboid.size;
+    return { scene: name, style, cuboid: `${gmesh.cuboid.method}: W:D:H = ${z.map((v) => (v / z[2]).toFixed(2)).join(' : ')} (${z.map((v) => v.toFixed(0)).join(' x ')} mm)` };
+  }
+  // crop box exactly as generate.js does (pad 4), on the cut-out it actually used
+  const used = gmesh.mask ? gmesh.mask.data : mask;
   let x0 = N, y0 = N, x1 = -1, y1 = -1;
-  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) if (mask[y * N + x] >= 0.5) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) if (used[y * N + x] >= 0.5) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
   x0 = Math.max(0, x0 - 4); y0 = Math.max(0, y0 - 4); x1 = Math.min(N - 1, x1 + 4); y1 = Math.min(N - 1, y1 + 4);
   const cw = x1 - x0 + 1, ch = y1 - y0 + 1;
   const res = p.width / 160;
@@ -139,12 +164,13 @@ function evaluate(name, style, pOverride = JSON.parse(process.env.PF_P || "{}"))
   return r;
 }
 
-const names = only ? only.split(',') : Object.keys(SCENES);
+const names = (only ? only.split(',') : Object.keys(SCENES)).filter((nm) => !REAL || existsSync(`${REAL}/ai/${nm}_${REALQ}.json`));
 const rows = [];
 for (const nm of names) for (const st of styleArg ? [styleArg] : SCENES[nm].style) rows.push(evaluate(nm, st));
 const f = (v, d = 1) => v.toFixed(d).padStart(6);
 console.log('scene     style      IoU%   shape%  rim%   normal°  depthRatio');
-for (const r of rows) console.log(`${r.scene.padEnd(9)} ${r.style.padEnd(9)} ${f(r.iou * 100)} ${f(r.shape)} ${f(r.rim)} ${f(r.normal)}   ${f(r.depthRatio, 2)}`);
-const avg = (k) => rows.reduce((a, r) => a + r[k], 0) / rows.length;
+for (const r of rows) console.log(r.cuboid ? `${r.scene.padEnd(9)} ${r.style.padEnd(9)}  full 3D box, ${r.cuboid}` : `${r.scene.padEnd(9)} ${r.style.padEnd(9)} ${f(r.iou * 100)} ${f(r.shape)} ${f(r.rim)} ${f(r.normal)}   ${f(r.depthRatio, 2)}`);
+const scored = rows.filter((r) => !r.cuboid);
+const avg = (k) => scored.reduce((a, r) => a + r[k], 0) / Math.max(1, scored.length);
 console.log(`AVERAGE             ${f(avg('iou') * 100)} ${f(avg('shape'))} ${f(avg('rim'))} ${f(avg('normal'))}`);
 writeFileSync(OUT + 'last.json', JSON.stringify(rows, null, 1));

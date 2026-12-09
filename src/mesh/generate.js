@@ -1,7 +1,7 @@
 // Turns an image (+ AI depth + AI mask) into a closed, printable triangle mesh.
 // All units are millimetres. Z is up; the model sits on Z = 0.
 import {
-  resample, luminance, blur, normalize, distanceTransform, makeField, equalizeDepth, textureDetail, convexHullMask, unbleedDepth,
+  resample, luminance, blur, normalize, distanceTransform, makeField, equalizeDepth, textureDetail, convexHullMask, unbleedDepth, refineMaskWithDepth,
 } from '../image/process.js';
 
 export const STYLES = [
@@ -16,7 +16,7 @@ export const STYLES = [
       { key: 'equalize', label: 'Spread depth over subject', min: 0, max: 1, step: 0.05, value: 0.3 },
       { key: 'texture', label: 'Surface texture from photo (mm)', min: 0, max: 2, step: 0.1, value: 0.4 },
       { key: 'resolution', label: 'Detail (grid)', min: 60, max: 360, step: 10, value: 220 },
-      { key: 'smoothing', label: 'Smoothing', min: 0, max: 6, step: 0.5, value: 1 },
+      { key: 'smoothing', label: 'Smoothing', min: 0, max: 6, step: 0.5, value: 2 },
       { key: 'mirror', label: 'Mirror depth to the back (full object, needs supports)', type: 'checkbox', value: false },
     ],
   },
@@ -32,6 +32,7 @@ export const STYLES = [
       { key: 'texture', label: 'Surface texture from photo (mm)', min: 0, max: 2, step: 0.1, value: 0 },
       { key: 'resolution', label: 'Detail (grid)', min: 60, max: 360, step: 10, value: 200 },
       { key: 'convex', label: 'Convex shape (box, crate, single block)', type: 'checkbox', value: true },
+      { key: 'solid3d', label: 'Rebuild as a real 3D box (when 2–3 sides are visible)', type: 'checkbox', value: true },
       { key: 'straight', label: 'Straighten the outline', type: 'checkbox', value: true },
     ],
   },
@@ -527,7 +528,179 @@ function boxHeights(cols, rows, inside, d, k, convex) {
   for (let kk = 0; kk < h.length; kk++) if (inside[kk]) { mn = Math.min(mn, h[kk]); mx = Math.max(mx, h[kk]); }
   const r = mx - mn || 1;
   for (let kk = 0; kk < h.length; kk++) h[kk] = inside[kk] ? (h[kk] - mn) / r : 0;
-  return { h, faces: planes.length };
+  return { h, faces: planes.length, planes, evalP };
+}
+
+/** Remove specks and stair-steps from a hard AI cut-out: small blur, then threshold. */
+function smoothOutline(mask) {
+  const r = Math.max(1, Math.round(Math.max(mask.width, mask.height) * +(globalThis.__PF_SMO ?? 0.004)));
+  const b = blur(mask, r, 2);
+  const out = makeField(mask.width, mask.height);
+  for (let i = 0; i < out.data.length; i++) out.data[i] = b.data[i] >= 0.5 ? 1 : 0;
+  return out;
+}
+
+/** True when the subject's outline is a box seen with three sides showing (a clean hexagon). */
+export function looksLikeBox(mask) {
+  if (!mask) return false;
+  const hull = maskHull(mask);
+  if (!hull || !hexagonBox(hull)) return false;
+  // the outline must actually fill its hexagon (not a round or spiky shape)
+  let a = 0; for (const v of mask.data) a += v >= 0.5 ? 1 : 0;
+  let ah = 0; for (let i = 0; i < hull.length; i++) { const p = hull[i], q = hull[(i + 1) % hull.length]; ah += p[0] * q[1] - q[0] * p[1]; }
+  return a / (Math.abs(ah) / 2) > 0.95;
+}
+
+/** Convex hull of the mask's pixels as a polygon (x right, y down), in pixel units. */
+function maskHull(mask) {
+  const { width: w, height: h, data } = mask, pts = [];
+  for (let y = 0; y < h; y++) {
+    let a = -1, b = -1;
+    for (let x = 0; x < w; x++) if (data[y * w + x] >= 0.5) { if (a < 0) a = x; b = x; }
+    if (a >= 0) pts.push([a, y], [a, y + 1], [b + 1, y], [b + 1, y + 1]);
+  }
+  if (pts.length < 3) return null;
+  pts.sort((p, q) => p[0] - q[0] || p[1] - q[1]);
+  const cr = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const lo = [], up = [];
+  for (const p of pts) { while (lo.length >= 2 && cr(lo[lo.length - 2], lo[lo.length - 1], p) <= 0) lo.pop(); lo.push(p); }
+  for (let i = pts.length - 1; i >= 0; i--) { const p = pts[i]; while (up.length >= 2 && cr(up[up.length - 2], up[up.length - 1], p) <= 0) up.pop(); up.push(p); }
+  lo.pop(); up.pop();
+  return lo.concat(up);
+}
+
+/**
+ * Fit a hexagon to a convex outline and read off a box's three edges. Under an
+ * orthographic view the outline of a box showing three sides is a hexagon with sides
+ * p1, p2, p3, -p1, -p2, -p3, and p_i = (first two rows of R)·L_i e_i, so
+ * Σ p_i p_iᵀ / L_i² = I: three linear equations for the three 1/L_i².
+ * Returns { dirs: [2D edge directions], len: [true edge lengths] } or null.
+ */
+function hexagonBox(hull) {
+  if (!hull || hull.length < 6) return null;
+  let poly = hull.slice();
+  // simplify to 6 corners: repeatedly drop the corner that adds the least area
+  const area = (a, b, c) => Math.abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) / 2;
+  let perim = 0; for (let i = 0; i < poly.length; i++) { const a = poly[i], b = poly[(i + 1) % poly.length]; perim += Math.hypot(b[0] - a[0], b[1] - a[1]); }
+  while (poly.length > 6) {
+    let bi = 0, ba = Infinity;
+    for (let i = 0; i < poly.length; i++) { const ar = area(poly[(i + poly.length - 1) % poly.length], poly[i], poly[(i + 1) % poly.length]); if (ar < ba) { ba = ar; bi = i; } }
+    poly.splice(bi, 1);
+  }
+  const sides = poly.map((a, i) => { const b = poly[(i + 1) % 6]; return [b[0] - a[0], b[1] - a[1]]; });
+  // opposite sides of a box outline are equal and parallel: check, then average
+  const P = [];
+  for (let i = 0; i < 3; i++) {
+    const a = sides[i], b = sides[i + 3];
+    const la = Math.hypot(...a), lb = Math.hypot(...b);
+    if (la < perim * 0.04 || lb < perim * 0.04) return null; // a corner is missing: not 3 sides
+    const cos = -(a[0] * b[0] + a[1] * b[1]) / (la * lb);
+    if (cos < 0.85 || Math.min(la, lb) / Math.max(la, lb) < 0.7) return null; // not a box outline (phone-photo perspective is fine)
+    P.push([(a[0] - b[0]) / 2, -(a[1] - b[1]) / 2]); // y up
+  }
+  // solve Σ w_i [x_i², y_i², x_i y_i] = [1, 1, 0] for w_i = 1/L_i²
+  const A = P.map(([x, y]) => [x * x, y * y, x * y]);
+  const M = [[A[0][0], A[1][0], A[2][0]], [A[0][1], A[1][1], A[2][1]], [A[0][2], A[1][2], A[2][2]]], B = [1, 1, 0];
+  const det3 = (m) => m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+  const D = det3(M);
+  if (Math.abs(D) < 1e-12) return null;
+  const wv = [0, 1, 2].map((c) => det3(M.map((r, q) => r.map((v, cc) => (cc === c ? B[q] : v)))) / D);
+  if (wv.some((v) => !(v > 0))) return null;
+  // each edge's projection can't be longer than the edge itself (sanity)
+  const len = wv.map((v) => 1 / Math.sqrt(v));
+  for (let i = 0; i < 3; i++) if (Math.hypot(...P[i]) > len[i] * 1.001) return null;
+  return { dirs: P, len };
+}
+
+/**
+ * Rebuild a whole box from its visible faces. Each visible face is a plane d = a·x + b·y + c
+ * in the AI depth (relative inverse depth, image coords). The depth scale k is unknown,
+ * but a box's faces meet at right angles, which fixes it: for face normals
+ * (k·a, -k·b, -1)·(k·a', -k·b', -1) = 0 → k² = -1 / (a·a' + b·b'). The three orthogonal
+ * axes plus how far the visible surface reaches along each give the box's true size.
+ * Returns null when the faces don't fit a box (then the relief is used instead).
+ */
+function reconstructCuboid(planes, evalP, inside, cols, rows, width, outline = null) {
+  if (!planes || planes.length < 2) return null;
+  // which face each cell shows (lower envelope = the visible plane), and how many cells
+  const count = new Array(planes.length).fill(0);
+  let nIn = 0;
+  for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) {
+    if (!inside[j * cols + i]) continue;
+    nIn++;
+    let bi = 0, bv = Infinity;
+    for (let c = 0; c < planes.length; c++) { const v = evalP(planes[c], i, j); if (v < bv) { bv = v; bi = c; } }
+    count[bi]++;
+  }
+  const faces = planes.map((pl, c) => ({ pl, n: count[c] })).filter((f) => f.n > nIn * 0.04).sort((a, b) => b.n - a.n).slice(0, 3);
+  if (faces.length < 2) return null;
+  // depth scale from the right angles between faces (least squares over the pairs)
+  let num = 0, den = 0;
+  for (let x = 0; x < faces.length; x++) for (let y = x + 1; y < faces.length; y++) {
+    const sxy = faces[x].pl[0] * faces[y].pl[0] + faces[x].pl[1] * faces[y].pl[1];
+    num += sxy; den += sxy * sxy;
+  }
+  if (!(den > 0) || num >= 0) return null;
+  const k = Math.sqrt(-num / den);
+  const norm = (v) => { const l = Math.hypot(...v); return v.map((c) => c / l); };
+  const dot = (u, v) => u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+  const cross = (u, v) => [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+  // world: x right, y up (image y flipped), z towards the camera = k·depth
+  const normals = faces.map((f) => norm([-k * f.pl[0], k * f.pl[1], 1]));
+  for (let x = 0; x < normals.length; x++) for (let y = x + 1; y < normals.length; y++) {
+    if (Math.abs(dot(normals[x], normals[y])) > 0.2) return null; // not a box (roof, cylinder, …)
+  }
+  // orthonormal axes, biggest face first
+  const u1 = normals[0];
+  const u2 = norm(normals[1].map((c, q) => c - dot(normals[1], u1) * u1[q]));
+  const u3 = norm(cross(u1, u2));
+  const axes = [u1, u2, u3];
+  // extent of the visible surface along each axis = the box's size
+  const proj = [[], [], []];
+  for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) {
+    if (!inside[j * cols + i]) continue;
+    let v = Infinity;
+    for (const f of faces) v = Math.min(v, evalP(f.pl, i, j));
+    const P = [i / cols, -j / cols, k * v];
+    for (let q = 0; q < 3; q++) proj[q].push(dot(P, axes[q]));
+  }
+  let ext = proj.map((a) => { a.sort((x, y) => x - y); return a[Math.floor(a.length * 0.995)] - a[Math.floor(a.length * 0.005)]; });
+  if (ext.some((e) => !(e > 0))) return null;
+  let method = 'depth';
+  if (faces.length === 3 && outline) {
+    // with three sides showing, the outline is a hexagon whose sides are the box's three
+    // edges seen from the camera: that gives exact proportions without trusting depth scale
+    const hx = hexagonBox(outline);
+    if (hx) {
+      // match each hexagon edge to the depth axis it is closest to (projected direction)
+      const used = new Set(), e2 = [0, 0, 0];
+      for (let q = 0; q < 3; q++) {
+        let best = -1, bs = -1;
+        for (let t = 0; t < 3; t++) {
+          if (used.has(t)) continue;
+          const a = axes[q], d = hx.dirs[t];
+          const sc = Math.abs(a[0] * d[0] + a[1] * d[1]) / (Math.hypot(a[0], a[1]) * Math.hypot(d[0], d[1]) + 1e-9);
+          if (sc > bs) { bs = sc; best = t; }
+        }
+        used.add(best); e2[q] = hx.len[best];
+      }
+      // hexagon lengths are in outline units: scale them to the depth estimate's overall size
+      const sc = Math.cbrt((ext[0] * ext[1] * ext[2]) / (e2[0] * e2[1] * e2[2]));
+      ext = e2.map((v) => v * sc);
+      method = 'outline';
+    }
+  }
+  // stand it on its bottom: the axis closest to "up" in the photo becomes Z
+  let up = 0;
+  for (let q = 1; q < 3; q++) if (Math.abs(axes[q][1]) > Math.abs(axes[up][1])) up = q;
+  const hz = [0, 1, 2].filter((q) => q !== up);
+  // keep the photo's left-right order: the horizontal axis most aligned with image x becomes X
+  if (Math.abs(axes[hz[1]][0]) > Math.abs(axes[hz[0]][0])) hz.reverse();
+  const s = width / Math.max(ext[hz[0]], ext[hz[1]]);
+  const X = ext[hz[0]] * s, Y = ext[hz[1]] * s, Z = ext[up] * s;
+  const V = [[0, 0, 0], [X, 0, 0], [X, Y, 0], [0, Y, 0], [0, 0, Z], [X, 0, Z], [X, Y, Z], [0, Y, Z]];
+  const F = [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]];
+  return { positions: new Float32Array(V.flat()), indices: new Uint32Array(F.flat()), cuboid: { size: [X, Y, Z], faces: faces.length, k, method } };
 }
 
 /**
@@ -538,10 +711,17 @@ function boxHeights(cols, rows, inside, d, k, convex) {
 const unbleedCache = new WeakMap();
 
 export function generateMesh(styleId, src, p) {
+  const ctx = {};
+  const out = generateMeshInner(styleId, src, p, ctx);
+  out.mask = ctx.mask; // the cut-out actually used (after the depth-based fixes)
+  return out;
+}
+
+function generateMeshInner(styleId, src, p, ctx) {
   const { imageData } = src;
   const W = imageData.width, H = imageData.height;
   const fullMask = src.mask || makeField(W, H, 1);
-  const mask = src.mask ? resample(src.mask, W, H) : fullMask;
+  let mask = src.mask ? resample(src.mask, W, H) : fullMask;
   let depth = src.depth ? resample(src.depth, W, H) : null;
   // undo the background bleed along the outline before anything else uses the depth
   // (when there's no background to measure it, the old outline-band repair is used instead)
@@ -549,12 +729,25 @@ export function generateMesh(styleId, src, p) {
   if (depth && src.mask) {
     // cached per (depth, mask) pair: style and slider changes don't redo it
     const key = src.depth, hit = unbleedCache.get(key);
-    const ub = hit && hit.mask === src.mask && hit.W === W ? hit.ub : unbleedDepth(depth, mask);
-    unbleedCache.set(key, { mask: src.mask, W, ub });
+    let ub, fixedMask;
+    if (hit && hit.mask === src.mask && hit.W === W) ({ ub, fixedMask } = hit);
+    else {
+      ub = unbleedDepth(depth, mask);
+      fixedMask = mask;
+      if (ub.bg) {
+        // let the depth fix the cut-out (shadows included, bites taken out), then redo the bleed fit
+        const rm = refineMaskWithDepth(mask, depth, ub.bg);
+        if (rm !== mask) { fixedMask = rm; ub = unbleedDepth(depth, rm); }
+      }
+      fixedMask = smoothOutline(fixedMask);
+      unbleedCache.set(key, { mask: src.mask, W, ub, fixedMask });
+    }
+    mask = fixedMask;
     depth = ub.field;
     if (ub.radius >= 0) { rimBand = 0; rimPx = ub.radius > 0 ? Math.ceil(ub.radius * Math.sqrt(ub.passes || 2) * 1.5) + Math.abs(ub.shift || 0) : 0; }
   }
 
+  ctx.mask = mask;
   switch (styleId) {
     case 'relief': {
       const { cols, rows } = gridSize(W, H, p.resolution);
@@ -602,6 +795,11 @@ export function generateMesh(styleId, src, p) {
       const dRaw = resample(cropped.fields.depth || cropped.fields.lum, cols, rows);
       const dClean = rimBand > 0 ? cleanSubjectDepth(dRaw.data, inside, cols, rows, Math.max(2, Math.round(Math.min(cols, rows) * rimBand)), 0) : dRaw.data;
       const fit = boxHeights(cols, rows, inside, dClean, p.faces, convex);
+      if (fit && convex && p.solid3d) {
+        // a box seen with 2–3 sides showing: rebuild the whole cuboid, not just the visible relief
+        const cuboid = reconstructCuboid(fit.planes, fit.evalP, inside, cols, rows, p.width, maskHull(mask));
+        if (cuboid) return cuboid;
+      }
       const hn = fit ? fit.h : equalizeDepth(dRaw, gm, 0).data;
       let tex = null;
       if (p.texture > 0) {

@@ -35,39 +35,39 @@ const sub = (a, b) => (x, y, z) => Math.max(a(x, y, z), -b(x, y, z));
 // camera pitch: look slightly down at the object like a typical product photo
 const view = (f, yaw, pitch) => rotX(rotY(f, yaw), pitch);
 
+// obj: shape in object space (y up), yaw/pitch: camera view, floor: y of the ground it stands on
+const S = (obj, yaw, pitch, floor, color, style, extra = {}) => ({ obj, yaw, pitch, floor, color, style, sdf: view(obj, yaw, pitch), ...extra });
+// cardboard with a packing-tape cross on top and down the front faces
+const tape = (x, y, z) => (Math.abs(x) < 0.09 || Math.abs(z) < 0.09) && y > 0.2 ? 1 : (Math.abs(x) < 0.09 && Math.abs(z) > 0.3) || (Math.abs(z) < 0.09 && Math.abs(x) > 0.4) ? 1 : 0;
 export const SCENES = {
-  sphere: { sdf: sphere(0.8), color: [200, 60, 50], style: ['object', 'figurine'] },
-  box: { sdf: view(box(0.55, 0.45, 0.45), 0.6, -0.45), color: [196, 150, 96], style: ['object', 'box'] },
-  can: { sdf: view(cyl(0.45, 0.7), 0, -0.35), color: [60, 120, 200], style: ['object'] },
-  cone: { sdf: view(cone(0.6, 0.7), 0, -0.25), color: [230, 180, 40], style: ['object'] },
-  donut: { sdf: view(torus(0.55, 0.22), 0, -1.1), color: [210, 140, 90], style: ['object', 'figurine'] },
-  figure: {
-    sdf: view(SU(0.12,
-      sphere(0.28, 0, 0.62, 0),
-      capsule(0, 0.3, 0, 0, -0.2, 0, 0.28),
-      capsule(-0.25, 0.25, 0, -0.55, -0.1, 0.1, 0.09),
-      capsule(0.25, 0.25, 0, 0.55, -0.1, 0.1, 0.09),
-      capsule(-0.14, -0.35, 0, -0.18, -0.85, 0.05, 0.11),
-      capsule(0.14, -0.35, 0, 0.18, -0.85, 0.05, 0.11)), 0.3, -0.15),
-    color: [120, 170, 90], style: ['object', 'figurine'],
-  },
-  mushroom: {
-    sdf: view(U(cyl(0.16, 0.45), move(sub(sphere(0.62), move(box(1, 1, 1), 0, -1, 0)), 0, 0.3, 0)), 0, -0.4),
-    color: [190, 60, 60], style: ['object'],
-  },
-  car: {
-    sdf: view(U(move(box(0.8, 0.18, 0.38, 0.08), 0, -0.1, 0), move(box(0.42, 0.16, 0.34, 0.1), -0.08, 0.2, 0),
-      ...[[-0.5, 0.4], [0.5, 0.4], [-0.5, -0.4], [0.5, -0.4]].map(([x, z]) => move(rotX(cyl(0.17, 0.06), Math.PI / 2), x, -0.3, z))), 0.5, -0.35),
-    color: [70, 70, 180], style: ['object', 'box'],
-  },
-  house: {
-    sdf: view(U(box(0.5, 0.35, 0.4), move((x, y, z) => Math.max(Math.abs(z) - 0.45, (Math.abs(x) * 0.6 + y * 0.8) - 0.0, -y), 0, 0.35, 0)), 0.55, -0.4),
-    color: [200, 200, 190], style: ['object', 'box'],
-  },
+  sphere: S(sphere(0.8), 0, -0.3, -0.8, [200, 60, 50], ['object', 'figurine']),
+  box: S(box(0.55, 0.45, 0.45), 0.6, -0.45, -0.45, [196, 150, 96], ['object', 'box'],
+    { albedo: (x, y, z, c) => (tape(x, y, z) ? [222, 190, 140] : c) }),
+  carton: S(box(0.5, 0.5, 0.45), -0.55, -0.5, -0.5, [205, 160, 110], ['object', 'box'],
+    { albedo: (x, y, z, c) => (tape(x, y, z) ? [230, 200, 150] : c) }),
+  can: S(cyl(0.45, 0.7), 0, -0.35, -0.7, [60, 120, 200], ['object']),
+  cone: S(cone(0.6, 0.7), 0, -0.25, -0.7, [230, 180, 40], ['object']),
+  donut: S(move(torus(0.55, 0.22), 0, 0, 0), 0, -1.1, -0.22, [210, 140, 90], ['object', 'figurine']),
+  figure: S(SU(0.12,
+    sphere(0.28, 0, 0.62, 0),
+    capsule(0, 0.3, 0, 0, -0.2, 0, 0.28),
+    capsule(-0.25, 0.25, 0, -0.55, -0.1, 0.1, 0.09),
+    capsule(0.25, 0.25, 0, 0.55, -0.1, 0.1, 0.09),
+    capsule(-0.14, -0.35, 0, -0.18, -0.85, 0.05, 0.11),
+    capsule(0.14, -0.35, 0, 0.18, -0.85, 0.05, 0.11)), 0.3, -0.15, -0.96, [120, 170, 90], ['object', 'figurine']),
+  mushroom: S(U(cyl(0.16, 0.45), move(sub(sphere(0.62), move(box(1, 1, 1), 0, -1, 0)), 0, 0.3, 0)), 0, -0.4, -0.45, [190, 60, 60], ['object']),
+  car: S(U(move(box(0.8, 0.18, 0.38, 0.08), 0, -0.1, 0), move(box(0.42, 0.16, 0.34, 0.1), -0.08, 0.2, 0),
+    ...[[-0.5, 0.4], [0.5, 0.4], [-0.5, -0.4], [0.5, -0.4]].map(([x, z]) => move(rotX(cyl(0.17, 0.06), Math.PI / 2), x, -0.3, z))), 0.5, -0.35, -0.47, [70, 70, 180], ['object', 'box']),
+  house: S(U(box(0.5, 0.35, 0.4), move((x, y, z) => Math.max(Math.abs(z) - 0.45, (Math.abs(x) * 0.8 + y) - 0.45, -y), 0, 0.35, 0)), 0.55, -0.4, -0.35, [200, 200, 190], ['object', 'box']),
+  // same carton through a normal camera lens (perspective), like a phone photo
+  cartonP: S(box(0.5, 0.5, 0.45), -0.55, -0.5, -0.5, [205, 160, 110], ['object', 'box'],
+    { persp: 3.2, albedo: (x, y, z, c) => (tape(x, y, z) ? [230, 200, 150] : c) }),
+  mug: S(U(sub(cyl(0.42, 0.5), move(cyl(0.36, 0.5), 0, 0.08, 0)), move(rotX(torus(0.22, 0.06), Math.PI / 2), 0.45, 0, 0)), -0.4, -0.45, -0.5, [235, 235, 230], ['object']),
 };
 
 /** Ray-march the scene. Returns photo (RGBA), true height h (closer = higher, scene units), mask, normals. */
-export function render(scene, N = 320, extent = 1.15) {
+export function render(scene, N = 320, extent = 1.15, asPhoto = false) {
+  if (asPhoto) return renderPhoto(scene, N, extent);
   const { sdf, color } = scene;
   const h = new Float32Array(N * N).fill(NaN), mask = new Float32Array(N * N);
   const photo = new Uint8ClampedArray(N * N * 4);
@@ -144,4 +144,59 @@ export function fakeAIMask({ N, mask }, shift = 0) {
     out[y * N + x] = a / n;
   }
   return out;
+}
+
+/**
+ * A more photo-like render for the real AI: the object stands on a floor in front of
+ * a wall, lit by a light that casts a shadow. Ground truth (h, mask) is the object only.
+ */
+export function renderPhoto(scene, N = 320, extent = 1.15) {
+  const { obj, yaw, pitch, floor, color, albedo, persp } = scene;
+  const floorF = (x, y, z) => y - floor;
+  const wallF = (x, y, z) => z + 1.4;
+  const world = (x, y, z) => Math.min(obj(x, y, z), floorF(x, y, z), wallF(x, y, z));
+  // camera space → object space
+  const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const toObj = (x, y, z) => { const y1 = cp * y - sp * z, z1 = sp * y + cp * z; return [cy * x + sy * z1, y1, -sy * x + cy * z1]; };
+  const toCam = (d) => { // object-space direction → camera-space z component
+    const x1 = cy * d[0] - sy * d[2], z1 = sy * d[0] + cy * d[2];
+    return -sp * d[1] + cp * z1 + 0 * x1;
+  };
+  const Lo = (() => { const v = [-0.5, 0.9, 0.55]; const n = Math.hypot(...v); return v.map((c) => c / n); })(); // light, object space
+  const h = new Float32Array(N * N).fill(NaN), mask = new Float32Array(N * N), photoPx = new Uint8ClampedArray(N * N * 4);
+  const march = (o, d, maxT, f) => { let t = 0; for (let s = 0; s < 220 && t < maxT; s++) { const v = f(o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t); if (v < 1e-4) return t; t += Math.max(v, 1e-4); } return -1; };
+  const dir = toObj(0, 0, -1);
+  let rnd = 7; const noise = () => ((rnd = (rnd * 16807) % 2147483647) / 2147483647 - 0.5);
+  for (let py = 0; py < N; py++) for (let px = 0; px < N; px++) {
+    const x = ((px + 0.5) / N * 2 - 1) * extent, y = -((py + 0.5) / N * 2 - 1) * extent;
+    let o, rd = dir;
+    if (persp) { // pinhole camera at distance `persp`, ~40° field of view
+      o = toObj(0, 0, persp);
+      const f = persp / extent * 0.95, v = [x / f * 1.0, y / f * 1.0, -1], l = Math.hypot(...v);
+      rd = toObj(v[0] / l, v[1] / l, v[2] / l);
+    } else o = toObj(x, y, 3);
+    const t = march(o, rd, 12, world);
+    const i = py * N + px;
+    let rgb = [30, 30, 30];
+    if (t >= 0) {
+      const p = [o[0] + rd[0] * t, o[1] + rd[1] * t, o[2] + rd[2] * t];
+      const dObj = obj(...p), dFl = floorF(...p), dW = wallF(...p);
+      const e = 1e-3;
+      const nrm = [world(p[0] + e, p[1], p[2]) - world(p[0] - e, p[1], p[2]), world(p[0], p[1] + e, p[2]) - world(p[0], p[1] - e, p[2]), world(p[0], p[1], p[2] + e) - world(p[0], p[1], p[2] - e)];
+      const nl = Math.hypot(...nrm) || 1;
+      let lam = Math.max(0, (nrm[0] * Lo[0] + nrm[1] * Lo[1] + nrm[2] * Lo[2]) / nl);
+      const so = [p[0] + nrm[0] / nl * 3e-3, p[1] + nrm[1] / nl * 3e-3, p[2] + nrm[2] / nl * 3e-3];
+      if (lam > 0 && march(so, Lo, 6, world) >= 0) lam *= 0.25; // shadow
+      let base;
+      if (dObj <= Math.min(dFl, dW) + 1e-3) {
+        h[i] = persp ? persp - t * (-toCam(rd)) : 3 - t; mask[i] = 1; // height = closeness to the camera
+        base = albedo ? albedo(p[0], p[1], p[2], color) : color;
+      } else if (dFl < dW) base = [196, 176, 150]; // wooden table
+      else base = [228, 226, 220]; // wall
+      const sh = 0.35 + 0.65 * lam;
+      rgb = base.map((c) => Math.max(0, Math.min(255, c * sh + noise() * 6)));
+    }
+    photoPx.set([rgb[0], rgb[1], rgb[2], 255], i * 4);
+  }
+  return { N, h, mask, photo: photoPx };
 }

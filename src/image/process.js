@@ -242,7 +242,23 @@ export function cleanMask(mask, threshold = 0.5) {
     if (y > 0) stack.push(i - w);
     if (y < h - 1) stack.push(i + w);
   }
-  for (let i = 0; i < w * h; i++) if (!outside[i]) out.data[i] = 1;
+  // fill only small enclosed holes (AI speckles); big ones are real (a donut, a mug handle,
+  // the gap between legs) and stay open
+  const maxHole = Math.max(64, bestSize * 0.015);
+  const seen = new Uint8Array(w * h);
+  for (let s = 0; s < w * h; s++) {
+    if (outside[s] || out.data[s] || seen[s]) continue;
+    const comp = [];
+    stack.push(s); seen[s] = 1;
+    while (stack.length) {
+      const i = stack.pop(); comp.push(i);
+      const x = i % w, y = (i / w) | 0;
+      for (const j of [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, y > 0 ? i - w : -1, y < h - 1 ? i + w : -1]) {
+        if (j >= 0 && !seen[j] && !outside[j] && !out.data[j]) { seen[j] = 1; stack.push(j); }
+      }
+    }
+    if (comp.length <= maxHole) for (const i of comp) out.data[i] = 1;
+  }
   return out;
 }
 
@@ -368,7 +384,7 @@ export function unbleedDepth(depth, mask, fixed = null) {
     // measure on a small copy (fast), then correct once at full size
     const f = 240 / size, sw = Math.max(8, Math.round(w * f)), sh = Math.max(8, Math.round(h * f));
     const est = unbleedDepth(resample(depth, sw, sh), resample(mask, sw, sh));
-    if (est.radius <= 0) return { field: depth, radius: est.radius, shift: 0 };
+    if (est.radius <= 0) return { field: depth, radius: est.radius, shift: 0, bg: est.bg ? resample(est.bg, w, h) : null };
     return unbleedDepth(depth, mask, { radius: Math.max(1, Math.round(est.radius / f)), shift: Math.round(est.shift / f), passes: est.passes, bg: resample(est.bg, w, h).data });
   }
   const d = depth.data, m0 = Float32Array.from(mask.data, (v) => Math.min(1, Math.max(0, v)));
@@ -489,6 +505,69 @@ export function unbleedDepth(depth, mask, fixed = null) {
       } }
     if (best === before) break;
   }
-  if (best.radius < 1) return { field: depth, radius: 0, shift: 0, bg: { width: w, height: h, data: bg } };
+  // only correct when a blur clearly explains the halo better than "no blur" does: a
+  // sharp depth map next to a floor or a shadow can look a little like a halo
+  const err0 = score(0, 0, 2).err;
+  if (best.radius < 1 || best.err > err0 * 0.3) return { field: depth, radius: 0, shift: 0, bg: { width: w, height: h, data: bg } };
   return { field: { width: w, height: h, data: finish(best.field, best.shift) }, radius: best.radius, shift: best.shift, passes: best.passes, bg: { width: w, height: h, data: bg } };
+}
+
+/**
+ * Fix the AI cut-out with the AI depth. Background removers often include a cast
+ * shadow (it has the floor's depth) or bite into a part that matches the backdrop's
+ * colour (it has the object's depth). `bg` is the background depth behind every pixel.
+ * Removes large mask regions at background depth, adds large regions inside the
+ * outline's hull that are clearly in front of the background. Thin strips (an object's
+ * base where it meets the floor, edge halos) are ignored.
+ */
+export function refineMaskWithDepth(mask, depth, bg) {
+  const { width: w, height: h } = mask, n = w * h;
+  const m = mask.data, d = depth.data, b = bg.data;
+  const ins = new Uint8Array(n);
+  let area = 0;
+  for (let i = 0; i < n; i++) if (m[i] >= 0.5) { ins[i] = 1; area++; }
+  if (area < 50) return mask;
+  // how far in front of the background the subject is (robust: from its well-inside pixels)
+  const dtIn = distanceTransform({ width: w, height: h, data: Float32Array.from(ins) }, 0.5).data;
+  const fronts = [];
+  for (let i = 0; i < n; i++) if (ins[i] && dtIn[i] > 4) fronts.push(d[i] - b[i]);
+  if (fronts.length < 50) return mask;
+  fronts.sort((x, y) => x - y);
+  const gap = fronts[Math.floor(fronts.length * 0.5)]; // typical subject-to-background depth gap
+  if (!(gap > 0.05)) return mask; // subject not clearly in front of its background: leave it
+  const r = Math.max(2, Math.round(Math.max(w, h) * 0.006));
+  const open = (f) => { // morphological opening: drops strips thinner than ~2r
+    const dt = distanceTransform({ width: w, height: h, data: f }, 0.5, false).data;
+    const er = Float32Array.from(dt, (v) => (v > r ? 1 : 0));
+    const dt2 = distanceTransform({ width: w, height: h, data: Float32Array.from(er, (v) => 1 - v) }, 0.5, false).data;
+    return Float32Array.from(dt2, (v, i) => (f[i] && v <= r + 0.5 ? 1 : 0));
+  };
+  const comps = (f, minSize) => { // connected components bigger than minSize
+    const seen = new Uint8Array(n), out = new Uint8Array(n), st = [];
+    for (let s0 = 0; s0 < n; s0++) {
+      if (!f[s0] || seen[s0]) continue;
+      const c = []; st.push(s0); seen[s0] = 1;
+      while (st.length) { const i = st.pop(); c.push(i); const x = i % w;
+        for (const j of [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, i - w, i + w]) if (j >= 0 && j < n && f[j] && !seen[j]) { seen[j] = 1; st.push(j); } }
+      if (c.length >= minSize) for (const i of c) out[i] = 1;
+    }
+    return out;
+  };
+  // 1) shadows & floor patches: inside the mask but at (or behind) background depth
+  const bgLike = new Float32Array(n);
+  for (let i = 0; i < n; i++) if (ins[i] && d[i] - b[i] < gap * 0.05) bgLike[i] = 1;
+  const remove = comps(open(bgLike), area * 0.01);
+  // 2) bites: inside the outline's hull, outside the mask, clearly in front of the background
+  const hull = convexHullMask({ width: w, height: h, data: Float32Array.from(ins) }).data;
+  const fgLike = new Float32Array(n);
+  for (let i = 0; i < n; i++) if (!ins[i] && hull[i] >= 0.5 && d[i] - b[i] > gap * 0.6) fgLike[i] = 1;
+  const add = comps(open(fgLike), area * 0.005);
+  let changed = 0;
+  const out = Float32Array.from(m);
+  for (let i = 0; i < n; i++) {
+    if (remove[i]) { out[i] = 0; changed++; } else if (add[i]) { out[i] = 1; changed++; }
+  }
+  if (!changed) return mask;
+  // keep the main piece only and close tiny holes again
+  return cleanMask({ width: w, height: h, data: out }, 0.5);
 }

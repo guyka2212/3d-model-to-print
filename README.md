@@ -14,6 +14,8 @@ Nothing is uploaded to a server. Images, models and AI inference all stay on the
   - If the models can't load (offline, blocked), it falls back to a brightness-based depth estimate and a colour-key cut-out, so it always works
 - **8 local styles**: 3D object, Box / building, Relief plaque, 3D figurine (puffy), Low-poly, Lithophane, Cut-out sign, Voxel / blocky. Each style has its own sliders (size, thickness, detail, smoothing and more).
   - **Box / building** finds the flat faces in the AI depth (gradient clustering + plane fitting) and rebuilds them as perfect planes, so edges and ridges come out straight and crisp. In convex mode the outline is straightened too.
+  - **Rebuild as a real 3D box** (on by default): when the photo shows 2–3 sides of a box, it works out the box's true depth from how the faces meet at right angles (or from the hexagon outline), and builds a complete cuboid that stands on its bottom face, not a one-sided relief. In "3D object", a box-like photo shows a hint to switch to this style.
+  - **Cleaner cut-outs**: the AI depth is used to fix the background mask. Cast shadows that sit at floor/wall depth are removed, and missing bites in front of the background are added back. Large holes such as a donut hole or a mug handle stay open.
   - Small images are upscaled before processing, so cut-out outlines stay smooth.
 - **Optional 360° models via an online service** (Meshy or Tripo): a complete model including the back and sides. This is the only feature that uploads anything: your image goes to the service you pick, using your own API key and credits. The key is kept only in your browser if you tick "remember". If a service blocks direct browser requests, deploy the tiny free proxy in `proxy/cloudflare-worker.js` and paste its URL under Advanced.
 - **Accepted inputs**: PNG, JPG, WebP, BMP, GIF, AVIF, SVG (or paste from the clipboard), plus 3D models: **STL, STEP/STP, IGES, BREP** (via OpenCascade WASM), **OBJ, 3MF, PLY, GLB/GLTF**
@@ -42,6 +44,13 @@ npm run build    # static site in dist/
 The build is a static site. Host `dist/` anywhere (GitHub Pages, Netlify, Vercel, S3). This repo deploys itself: `.github/workflows/deploy.yml` builds the site on every push to `main` (or the development branch) and publishes it to the `gh-pages` branch, which GitHub Pages serves.
 
 AI model weights (about 50–200 MB) download from the Hugging Face Hub the first time someone uses them, and the browser caches them after that. WebGPU (Chrome, Edge, recent Safari) is much faster than the WASM fallback.
+
+## Fidelity tests
+
+`tools/fidelity/` checks how close the 3D model is to the photographed object, over 12 test objects (box, carton, can, cone, donut, mug, figure, mushroom, car, house…):
+
+- `npm run fidelity` renders each object with known geometry, simulates the AI's depth and mask, builds the mesh and reports outline IoU, shape error, rim error and surface-normal error. Add `--png` to write side-by-side images to `tools/fidelity/out/`.
+- To test with the **real** in-browser AI: `node tools/fidelity/make-photos.mjs`, then `npm run build && npx vite preview --port 4173` and `node tools/fidelity/real-ai.cjs` (downloads the models from Hugging Face), then `PF_REAL=tools/fidelity/real npm run fidelity`.
 
 ## Project layout
 
