@@ -24,6 +24,7 @@ export const STYLES = [
       { key: 'roundBack', label: 'Back shape: copy of the front ↔ rounded', min: 0, max: 1, step: 0.1, value: 1 },
       { key: 'taper', label: 'Round off the edge where front meets back', min: 0, max: 1, step: 0.05, value: 0.3 },
       { key: 'fillGaps', label: 'Close gaps and bites in the outline', min: 0, max: 1, step: 0.05, value: 0 },
+      { key: 'roundFront', label: 'Round front (ball-like; the AI depth only adds detail)', min: 0, max: 1, step: 0.05, value: 0 },
       { key: 'shell', label: 'Smooth rounded shell (fills openings and deep holes)', min: 0, max: 1, step: 0.05, value: 0 },
     ],
   },
@@ -1053,7 +1054,8 @@ function generateMeshInner(styleId, src, p, ctx) {
       // shape of the outline, √(2φ) with ∇²φ = −1: a part is about as thick as it is wide
       // there (a tube gets a round cross-section), so the hidden side gets a real-world scale
       const shell = p.mirror ? (p.shell ?? 0) : 0;
-      const dome = p.mirror && (p.roundBack ?? 0) > 0 ? inflate(gm.data, cols, rows) : null;
+      const roundFront = p.mirror ? (p.roundFront ?? 0) : 0;
+      const dome = p.mirror && ((p.roundBack ?? 0) > 0 || roundFront > 0) ? inflate(gm.data, cols, rows) : null;
       const rb = dome ? (p.roundBack ?? 0) : 0;
       let filled = null;
       if (shell > 0) {
@@ -1065,6 +1067,24 @@ function generateMeshInner(styleId, src, p, ctx) {
         for (let k = 0; k < hs.length; k++) hs[k] = gm.data[k] >= 0.5 ? Math.max(0, gd.data[k] * depthMm + (tex ? tex.data[k] * p.texture * 0.5 : 0)) : 0;
         filled = concaveEnvelope(hs, gm.data, cols, rows);
       }
+      let frontShape = null;
+      if (roundFront > 0 && dome) {
+        // round things: the front is a smooth dome over the outline that curves down to meet
+        // the back at the edge on every side (no straight walls), and the AI depth only adds
+        // its surface detail (pits already filled) on top
+        const src = filled || (() => { const a = new Float32Array(top.length); for (let k = 0; k < a.length; k++) a[k] = gm.data[k] >= 0.5 ? Math.max(0, gd.data[k] * depthMm) : 0; return a; })();
+        const wsum = blur({ width: cols, height: rows, data: Float32Array.from(gm.data, (v) => (v >= 0.5 ? 1 : 0)) }, Math.max(2, Math.min(cols, rows) * 0.06), 2).data;
+        const lo = blur({ width: cols, height: rows, data: src }, Math.max(2, Math.min(cols, rows) * 0.06), 2).data;
+        let mxd = 0; for (const v of dome) if (v > mxd) mxd = v;
+        const lim = 0.1 * depthMm;
+        frontShape = new Float32Array(top.length);
+        for (let k = 0; k < top.length; k++) {
+          if (gm.data[k] < 0.5) continue;
+          const det = Math.max(-lim, Math.min(lim, src[k] - lo[k] / Math.max(1e-3, wsum[k])));
+          const e = dome[k] / Math.max(1e-6, mxd); // detail fades out towards the rim
+          frontShape[k] = Math.max(0, 0.9 * depthMm * e + det * Math.min(1, e * 3));
+        }
+      }
       let taperMm = 0;
       if (dome && (p.taper ?? 0) > 0) { let mx = 0; for (const v of dome) if (v > mx) mx = v; taperMm = p.taper * mx * cell; }
       for (let k = 0; k < top.length; k++) {
@@ -1073,7 +1093,8 @@ function generateMeshInner(styleId, src, p, ctx) {
         let h = gd.data[k] * depthMm + (tex ? tex.data[k] * p.texture * 0.5 : 0);
         h = Math.max(0, h);
         if (filled && filled[k] > h) h += shell * (filled[k] - h);
-        top[k] = p.base + h;
+        if (frontShape) h += roundFront * (frontShape[k] - h);
+        top[k] = (frontShape ? p.base * (1 - roundFront) : p.base) + h;
         bottom[k] = p.mirror ? -(p.backScale ?? 1) * ((1 - rb) * h + (dome ? rb * dome[k] * cell : 0)) : 0;
         if (dome && taperMm > 0) {
           // round objects: front and back meet at the outline (no straight wall around the edge)
