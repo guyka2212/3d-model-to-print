@@ -291,6 +291,60 @@ function applyContrast(v, c) {
  * rim continues the surface instead of sagging. Also smooths with a masked blur
  * that never mixes in background values.
  */
+/**
+ * Smallest surface above h that is concave along rows, columns and both diagonals, inside
+ * the outline only (each straight run inside the outline gets its own upper hull, so the
+ * outline's own bays are never bridged and the rim is never raised). Iterated, it converges
+ * on the concave envelope: dips and openings of any width are filled, domes stay as they are.
+ */
+function concaveEnvelope(h, m, cols, rows) {
+  let cur = Float32Array.from(h);
+  const dirs = [[1, 0], [0, 1], [1, 1], [1, -1]];
+  const xs = new Int32Array(cols + rows), ks = new Int32Array(cols + rows), hull = new Int32Array(cols + rows);
+  for (let it = 0; it < 6; it++) {
+    const next = Float32Array.from(cur);
+    let change = 0;
+    for (const [dx, dy] of dirs) {
+      // every line in this direction: start from each cell whose predecessor is off-grid
+      for (let y0 = 0; y0 < rows; y0++) for (let x0 = 0; x0 < cols; x0++) {
+        const px = x0 - dx, py = y0 - dy;
+        if (px >= 0 && py >= 0 && px < cols && py < rows) continue;
+        let n = 0;
+        const flush = () => {
+          if (n >= 3) {
+            // upper hull of (t, cur) over this run, then lift every cell to it
+            let hn = 0;
+            for (let q = 0; q < n; q++) {
+              while (hn >= 2) {
+                const a = hull[hn - 2], b = hull[hn - 1];
+                const cross = (xs[b] - xs[a]) * (cur[ks[q]] - cur[ks[a]]) - (cur[ks[b]] - cur[ks[a]]) * (xs[q] - xs[a]);
+                if (cross >= 0) hn--; else break;
+              }
+              hull[hn++] = q;
+            }
+            for (let s = 0; s + 1 < hn; s++) {
+              const a = hull[s], b = hull[s + 1], ha = cur[ks[a]], hb = cur[ks[b]];
+              for (let q = a + 1; q < b; q++) {
+                const v = ha + ((hb - ha) * (q - a)) / (b - a), k = ks[q];
+                if (v > next[k]) { change = Math.max(change, v - next[k]); next[k] = v; }
+              }
+            }
+          }
+          n = 0;
+        };
+        for (let x = x0, y = y0; x >= 0 && y >= 0 && x < cols && y < rows; x += dx, y += dy) {
+          const k = y * cols + x;
+          if (m[k] >= 0.5) { xs[n] = n; ks[n] = k; n++; } else flush();
+        }
+        flush();
+      }
+    }
+    cur = next;
+    if (change < 1e-3) break;
+  }
+  return cur;
+}
+
 /** Round "balloon" height over a mask, in grid cells: √(2φ) with ∇²φ = -1, φ = 0 outside. */
 function inflate(m, cols, rows) {
   const n = cols * rows, ins = new Uint8Array(n);
@@ -1004,28 +1058,12 @@ function generateMeshInner(styleId, src, p, ctx) {
       let filled = null;
       if (shell > 0) {
         // round things (helmets, balls, fruit): pits and openings the AI sees into (a
-        // helmet's face opening) are filled in like a closed shell. A grey-level closing
-        // (max then min filter, inside the outline only) fills every dip narrower than the
-        // filter; convex surfaces (a ball, a cone) come out of it unchanged.
+        // helmet's face opening), however wide, are filled in like a closed shell: the front
+        // is lifted to its concave envelope. A ball or a cone is already concave there and
+        // comes out unchanged.
         const hs = new Float32Array(top.length);
-        // outside the outline counts as height 0, so nothing near the edge gets raised
         for (let k = 0; k < hs.length; k++) hs[k] = gm.data[k] >= 0.5 ? Math.max(0, gd.data[k] * depthMm + (tex ? tex.data[k] * p.texture * 0.5 : 0)) : 0;
-        const R = Math.max(2, Math.round(Math.min(cols, rows) * 0.2));
-        const pass = (src, useMax, horiz) => {
-          const o = new Float32Array(src.length);
-          for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) {
-            const k = j * cols + i;
-            let v = src[k];
-            for (let d = -R; d <= R; d++) {
-              const x = horiz ? i + d : i, y = horiz ? j : j + d;
-              const w = x < 0 || y < 0 || x >= cols || y >= rows ? 0 : src[y * cols + x];
-              v = useMax ? Math.max(v, w) : Math.min(v, w);
-            }
-            o[k] = v;
-          }
-          return o;
-        };
-        filled = pass(pass(pass(pass(hs, true, true), true, false), false, true), false, false);
+        filled = concaveEnvelope(hs, gm.data, cols, rows);
       }
       let taperMm = 0;
       if (dome && (p.taper ?? 0) > 0) { let mx = 0; for (const v of dome) if (v > mx) mx = v; taperMm = p.taper * mx * cell; }

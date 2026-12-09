@@ -12,7 +12,7 @@ import {
   IMAGE_EXTS, resample,
 } from './image/process.js';
 import { MODEL_EXTS, loadModelFile } from './io/importers.js';
-import { weld, toSTL, toOBJ, to3MF, buildSlicerPackage, settingsSheet, download, fmtTime } from './io/exporters.js';
+import { weld, toSTL, toOBJ, to3MF, buildSlicerPackage, settingsSheet, download, fmtTime, colorHowTo } from './io/exporters.js';
 import { filamentPalette, hex, colorName } from './mesh/color.js';
 import { estimateDepth, removeBackground, detectDevice, embedImage } from './ai/client.js';
 import { classifyEmbedding, CLASSIFY_MODEL, PLANS, niceCat } from './ai/classify.js';
@@ -589,6 +589,8 @@ function updateColors(slicer) {
     paint = null;
     viewer.setPalette(null);
     $('palette').innerHTML = '';
+    $('colorSteps').innerHTML = '';
+    document.querySelector('[data-raw="obj"]').textContent = 'OBJ';
     $('colorHint').textContent = 'Prints in one filament. Pick 2–8 colours if your printer has an AMS, MMU or tool changer.';
   } else {
     paint = colorMesh.cache[n] || (colorMesh.cache[n] = filamentPalette(colorMesh.mesh, n));
@@ -597,8 +599,10 @@ function updateColors(slicer) {
     $('palette').innerHTML = paint.palette.map((c, i) => `<div class="sw"><i style="background:${hex(c)}"></i>Filament ${i + 1}: ${colorName(c)} <span class="muted">${hex(c)} · ${Math.round((paint.areas[i] / tot) * 100)}%</span></div>`).join('');
     $('colorHint').textContent = slicer.format === 'cura'
       ? "Cura can't read painted colours, so the Cura file prints in one colour. The 3MF and OBJ buttons below keep the colours."
-      : `The file comes already painted with these ${paint.palette.length} filaments. Set the same colours in your slicer's filament list.`;
+      : `The file comes already painted with these ${paint.palette.length} filaments.`;
     if (paint.palette.length < n) $('colorHint').textContent = `This model only has ${paint.palette.length} clearly different colours. ` + $('colorHint').textContent;
+    document.querySelector('[data-raw="obj"]').textContent = '🎨 Colour OBJ';
+    $('colorSteps').innerHTML = slicer.format === 'cura' ? '' : `<b>To print in colour in ${slicer.name}:</b><ol>${colorHowTo(paint.palette.length, slicer).map((t) => `<li>${t}</li>`).join('')}</ol>`;
   }
   $('dlgShot').src = viewer.screenshot();
 }
@@ -619,7 +623,9 @@ $('exportBtn').onclick = async () => {
     const mesh = meshForExport();
     const pkg = buildSlicerPackage({ mesh, name: state.name, s: lastExport.s, printer: lastExport.printer, material: lastExport.material, slicer: lastExport.slicer, analysis: state.analysis, stylesName: lastExport.styleName, paint });
     download(pkg.data, pkg.filename, pkg.mime);
-    toast(`Downloaded ${pkg.filename}. Open it in ${lastExport.slicer.name}.`);
+    toast(paint && lastExport.slicer.format !== 'cura'
+      ? `Downloaded ${pkg.filename}. In ${lastExport.slicer.name}, add filaments until there are ${paint.palette.length}: the colours show once they exist.`
+      : `Downloaded ${pkg.filename}. Open it in ${lastExport.slicer.name}.`);
   } catch (e) {
     console.error(e);
     toast('Export failed: ' + e.message, true);
@@ -638,7 +644,7 @@ document.querySelectorAll('[data-raw]').forEach((b) => (b.onclick = async () => 
   const mesh = meshForExport();
   const p = lastExport.printer;
   if (kind === 'stl') download(toSTL(mesh, base), `${base}.stl`, 'model/stl');
-  if (kind === 'obj') download(toOBJ(mesh, base), `${base}.obj`, 'text/plain');
+  if (kind === 'obj') download(toOBJ(mesh, base, paint), `${base}${paint ? '_colours' : ''}.obj`, 'text/plain');
   if (kind === '3mf') download(to3MF(mesh, base, [p.bed[0] / 2, p.bed[1] / 2], paint), `${base}.3mf`, 'model/3mf');
   idle();
 }));

@@ -65,9 +65,28 @@ export function toSTL(mesh, name = 'model') {
   return new Uint8Array(buf);
 }
 
-export function toOBJ(mesh, name = 'model') {
+export function toOBJ(mesh, name = 'model', paint = null) {
   const { vertices: v, triangles: t } = mesh;
   const out = [`# PrintForge export (millimetres, Z up)`, `o ${name}`];
+  if (paint && paint.palette.length > 1) {
+    // multi-colour: every face gets exactly its filament's colour (vertices are split along the
+    // colour borders), so Bambu Studio / OrcaSlicer's "import colours" dialog finds exactly
+    // these filaments and creates them for you
+    out.splice(1, 0, `# ${paint.palette.length} colours, one per filament: ${paint.palette.map((c) => hex(c)).join(' ')}`, '# vertex colours: v x y z r g b');
+    const id = new Map(), faces = [];
+    const vert = (k, ci) => {
+      const key = k * 16 + ci;
+      let n = id.get(key);
+      if (n === undefined) {
+        n = id.size + 1; id.set(key, n);
+        const c = paint.palette[ci];
+        out.push(`v ${fmt(v[k * 3])} ${fmt(v[k * 3 + 1])} ${fmt(v[k * 3 + 2])} ${c[0].toFixed(3)} ${c[1].toFixed(3)} ${c[2].toFixed(3)}`);
+      }
+      return n;
+    };
+    for (let i = 0; i < t.length; i += 3) { const ci = paint.triColor[i / 3]; faces.push(`f ${vert(t[i], ci)} ${vert(t[i + 1], ci)} ${vert(t[i + 2], ci)}`); }
+    return strToU8(out.concat(faces).join('\n') + '\n');
+  }
   const c = mesh.colors;
   if (c) out.splice(1, 0, '# vertex colours: v x y z r g b (Bambu Studio, OrcaSlicer and PrusaSlicer read them)');
   for (let i = 0; i < v.length; i += 3) out.push(`v ${fmt(v[i])} ${fmt(v[i + 1])} ${fmt(v[i + 2])}` + (c ? ` ${c[i].toFixed(3)} ${c[i + 1].toFixed(3)} ${c[i + 2].toFixed(3)}` : ''));
@@ -431,10 +450,25 @@ export function settingsSheet({ s, printer, material, slicer, name, analysis, st
 
 /** Filament list + what to do in the slicer for a multi-colour print. */
 export function colorSteps(paint, slicer) {
+  const n = paint.palette.length;
   const list = paint.palette.map((c, i) => `Filament ${i + 1}: ${colorName(c)} (${hex(c)})`);
   if (slicer.format === 'cura') return [...list, 'Cura cannot read painted colours: this file prints in one colour. Use Bambu Studio, OrcaSlicer or PrusaSlicer for multi-colour.'];
-  const app = slicer.format === 'bbl' ? 'the slicer' : 'PrusaSlicer';
-  return [...list, `The model is already painted. In ${app}, make sure the printer profile has ${paint.palette.length} filaments (AMS / MMU / tool changer) and set each filament's colour as listed, then slice.`];
+  return [...list, ...colorHowTo(n, slicer).map((t, i) => `${i + 1}. ${t}`)];
+}
+
+/** Step-by-step: how to get the painted colours to show and print in the slicer. */
+export function colorHowTo(n, slicer) {
+  if (slicer.format === 'prusa') return [
+    `Pick a multi-material printer profile (an MMU or XL ${n}-tool profile): with a single-extruder profile PrusaSlicer ignores the colours.`,
+    'Open the .3mf: the painted areas show in the extruder colours.',
+    `Set each extruder's filament colour as listed, then slice.`,
+  ];
+  return [
+    `Open the .3mf. The model is already painted with filaments 1–${n}.`,
+    `In the Filament list on the left, press + until there are ${n} filaments (the painting only shows once they exist).`,
+    'Click each filament\'s colour square and set it to the colour listed, then map them to your AMS slots and slice.',
+    `Shortcut: download the "🎨 Colour OBJ" (button at the bottom) and open that instead. ${slicer.name} asks how to turn its colours into filaments and creates the ${n} filaments with the right colours for you.`,
+  ];
 }
 
 export function fmtTime(min) {
