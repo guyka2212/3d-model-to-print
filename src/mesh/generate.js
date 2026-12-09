@@ -1,7 +1,7 @@
 // Turns an image (+ AI depth + AI mask) into a closed, printable triangle mesh.
 // All units are millimetres. Z is up; the model sits on Z = 0.
 import {
-  resample, luminance, blur, normalize, distanceTransform, makeField, equalizeDepth, textureDetail, convexHullMask,
+  resample, luminance, blur, normalize, distanceTransform, makeField, equalizeDepth, textureDetail, convexHullMask, unbleedDepth,
 } from '../image/process.js';
 
 export const STYLES = [
@@ -13,7 +13,7 @@ export const STYLES = [
       { key: 'width', label: 'Width (mm)', min: 20, max: 250, step: 1, value: 80 },
       { key: 'depthPct', label: 'Depth (% of width)', min: 5, max: 120, step: 5, value: 50 },
       { key: 'base', label: 'Back plate thickness (mm)', min: 0.8, max: 10, step: 0.2, value: 2 },
-      { key: 'equalize', label: 'Spread depth over subject', min: 0, max: 1, step: 0.05, value: 0.6 },
+      { key: 'equalize', label: 'Spread depth over subject', min: 0, max: 1, step: 0.05, value: 0.3 },
       { key: 'texture', label: 'Surface texture from photo (mm)', min: 0, max: 2, step: 0.1, value: 0.4 },
       { key: 'resolution', label: 'Detail (grid)', min: 60, max: 360, step: 10, value: 220 },
       { key: 'smoothing', label: 'Smoothing', min: 0, max: 6, step: 0.5, value: 1 },
@@ -275,7 +275,45 @@ function applyContrast(v, c) {
  * rim continues the surface instead of sagging. Also smooths with a masked blur
  * that never mixes in background values.
  */
-function cleanSubjectDepth(d, inside, cols, rows, margin, smoothCells) {
+/** Round "balloon" height over a mask, in grid cells: √(2φ) with ∇²φ = -1, φ = 0 outside. */
+function inflate(m, cols, rows) {
+  const n = cols * rows, ins = new Uint8Array(n);
+  for (let i = 0; i < n; i++) ins[i] = m[i] >= 0.5 ? 1 : 0;
+  // coarse-to-fine SOR so large shapes converge quickly
+  const solve = (c, r, inside, init) => {
+    const phi = init || new Float32Array(c * r);
+    const iters = Math.min(400, Math.max(60, Math.round(Math.max(c, r) * 1.5)));
+    for (let it = 0; it < iters; it++) {
+      for (let y = 0; y < r; y++) for (let x = 0; x < c; x++) {
+        const k = y * c + x; if (!inside[k]) { phi[k] = 0; continue; }
+        const a = x > 0 ? phi[k - 1] : 0, b = x < c - 1 ? phi[k + 1] : 0, u = y > 0 ? phi[k - c] : 0, d = y < r - 1 ? phi[k + c] : 0;
+        phi[k] += 1.85 * ((a + b + u + d + 1) / 4 - phi[k]);
+      }
+    }
+    return phi;
+  };
+  let phi;
+  if (cols > 48 && rows > 48) {
+    const c2 = cols >> 1, r2 = rows >> 1, in2 = new Uint8Array(c2 * r2);
+    for (let y = 0; y < r2; y++) for (let x = 0; x < c2; x++) in2[y * c2 + x] = ins[(2 * y) * cols + 2 * x] && ins[Math.min(rows - 1, 2 * y + 1) * cols + Math.min(cols - 1, 2 * x + 1)] ? 1 : 0;
+    const coarse = solve(c2, r2, in2, null);
+    const init = new Float32Array(n);
+    for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++) init[y * cols + x] = 4 * coarse[Math.min(r2 - 1, y >> 1) * c2 + Math.min(c2 - 1, x >> 1)];
+    phi = solve(cols, rows, ins, init);
+  } else phi = solve(cols, rows, ins, null);
+  const out = new Float32Array(n);
+  for (let i = 0; i < n; i++) out[i] = ins[i] ? Math.sqrt(2 * Math.max(0, phi[i])) : 0;
+  return out;
+}
+
+/**
+ * Repair the depth along the outline. Rim cells (closer than `margin` cells to the
+ * edge) get the local surface continued from the trusted interior: a weighted
+ * least-squares plane. With capTol = null the rim is replaced by that plane; with a
+ * number, the plane (+capTol) only caps the rim from above, which removes lips and
+ * spikes but keeps genuine drop-offs (round edges) untouched.
+ */
+function cleanSubjectDepth(d, inside, cols, rows, margin, smoothCells, capTol = null) {
   const n = cols * rows;
   // 1) masked blur
   let v = Float32Array.from(d);
@@ -315,7 +353,7 @@ function cleanSubjectDepth(d, inside, cols, rows, margin, smoothCells) {
     const A = [[sxx, sxy, sx], [sxy, syy, sy], [sx, sy, sw]], B = [sxz, syz, sz];
     const det = (m) => m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
     const D = det(A);
-    if (Math.abs(D) < 1e-9) { out[i] = sz / sw; continue; }
+    if (Math.abs(D) < 1e-9) { if (capTol == null) out[i] = sz / sw; continue; }
     const c = det(A.map((r, k) => [r[0], r[1], B[k]])) / D;
     // never extrapolate beyond the local range of the data (prevents spikes)
     let lo = Infinity, hi = -Infinity;
@@ -324,7 +362,8 @@ function cleanSubjectDepth(d, inside, cols, rows, margin, smoothCells) {
       const j = y * cols + x; if (known[j]) { lo = Math.min(lo, v[j]); hi = Math.max(hi, v[j]); }
     }
     const pad = (hi - lo) * 1.2;
-    out[i] = Math.min(hi + pad, Math.max(lo - pad, c));
+    const plane = Math.min(hi + pad, Math.max(lo - pad, c));
+    out[i] = capTol == null ? plane : Math.min(v[i], plane + capTol);
   }
   v = out;
   return v;
@@ -496,12 +535,25 @@ function boxHeights(cols, rows, inside, d, k, convex) {
  * @param {{imageData: ImageData, depth: object|null, mask: object|null}} src
  * @param {object} p params
  */
+const unbleedCache = new WeakMap();
+
 export function generateMesh(styleId, src, p) {
   const { imageData } = src;
   const W = imageData.width, H = imageData.height;
   const fullMask = src.mask || makeField(W, H, 1);
-  const depth = src.depth ? resample(src.depth, W, H) : null;
   const mask = src.mask ? resample(src.mask, W, H) : fullMask;
+  let depth = src.depth ? resample(src.depth, W, H) : null;
+  // undo the background bleed along the outline before anything else uses the depth
+  // (when there's no background to measure it, the old outline-band repair is used instead)
+  let rimBand = 0.07, rimPx = 0;
+  if (depth && src.mask) {
+    // cached per (depth, mask) pair: style and slider changes don't redo it
+    const key = src.depth, hit = unbleedCache.get(key);
+    const ub = hit && hit.mask === src.mask && hit.W === W ? hit.ub : unbleedDepth(depth, mask);
+    unbleedCache.set(key, { mask: src.mask, W, ub });
+    depth = ub.field;
+    if (ub.radius >= 0) { rimBand = 0; rimPx = ub.radius > 0 ? Math.ceil(ub.radius * Math.sqrt(ub.passes || 2) * 1.5) + Math.abs(ub.shift || 0) : 0; }
+  }
 
   switch (styleId) {
     case 'relief': {
@@ -530,7 +582,16 @@ export function generateMesh(styleId, src, p) {
     }
 
     case 'box': {
-      const m0 = p.straight && p.convex ? convexHullMask(mask) : mask;
+      // a box is convex: if the outline clearly isn't (car wheels, L-shapes), don't force it
+      let convex = p.convex;
+      let m0 = mask;
+      if (p.convex) {
+        const hull = convexHullMask(mask);
+        let a = 0, ah = 0;
+        for (let i = 0; i < mask.data.length; i++) { a += mask.data[i] >= 0.5 ? 1 : 0; ah += hull.data[i] >= 0.5 ? 1 : 0; }
+        if (ah > 0 && a / ah < 0.93) convex = false;
+        else if (p.straight) m0 = hull;
+      }
       const cropped = cropToMask({ depth, lum: luminance(imageData) }, m0);
       const cm = cropped.mask;
       const { cols, rows } = gridSize(cm.width, cm.height, p.resolution);
@@ -539,8 +600,8 @@ export function generateMesh(styleId, src, p) {
       const inside = new Uint8Array(cols * rows);
       for (let k = 0; k < inside.length; k++) inside[k] = gm.data[k] >= 0.5 ? 1 : 0;
       const dRaw = resample(cropped.fields.depth || cropped.fields.lum, cols, rows);
-      const dClean = cleanSubjectDepth(dRaw.data, inside, cols, rows, Math.max(2, Math.round(Math.min(cols, rows) * 0.07)), 0);
-      const fit = boxHeights(cols, rows, inside, dClean, p.faces, p.convex);
+      const dClean = rimBand > 0 ? cleanSubjectDepth(dRaw.data, inside, cols, rows, Math.max(2, Math.round(Math.min(cols, rows) * rimBand)), 0) : dRaw.data;
+      const fit = boxHeights(cols, rows, inside, dClean, p.faces, convex);
       const hn = fit ? fit.h : equalizeDepth(dRaw, gm, 0).data;
       let tex = null;
       if (p.texture > 0) {
@@ -566,8 +627,19 @@ export function generateMesh(styleId, src, p) {
       const ins = new Uint8Array(cols * rows);
       for (let k = 0; k < ins.length; k++) ins[k] = gm.data[k] >= 0.5 ? 1 : 0;
       const raw = resample(cropped.fields.depth || cropped.fields.lum, cols, rows);
-      const margin = Math.max(2, Math.round(Math.min(cols, rows) * 0.07));
-      const cleaned = { width: cols, height: rows, data: cleanSubjectDepth(raw.data, ins, cols, rows, margin, p.smoothing) };
+      let cleaned;
+      if (rimBand > 0) {
+        // no background to measure the bleed: rebuild a band along the outline
+        const margin = Math.max(2, Math.round(Math.min(cols, rows) * rimBand));
+        cleaned = { width: cols, height: rows, data: cleanSubjectDepth(raw.data, ins, cols, rows, margin, p.smoothing) };
+      } else {
+        // bleed already removed: only cap the strip it touched, in case it overshot
+        const capCells = rimPx > 0 ? Math.max(1, Math.ceil(rimPx * cols / cm.width)) : 0;
+        let lo = Infinity, hi = -Infinity;
+        for (let k = 0; k < ins.length; k++) if (ins[k]) { lo = Math.min(lo, raw.data[k]); hi = Math.max(hi, raw.data[k]); }
+        cleaned = { width: cols, height: rows, data: cleanSubjectDepth(raw.data, ins, cols, rows, capCells, p.smoothing, capCells ? (hi - lo) * 0.03 : null) };
+        if (!capCells) cleaned.data = cleanSubjectDepth(raw.data, ins, cols, rows, 0, p.smoothing);
+      }
       const gd = equalizeDepth(cleaned, gm, p.equalize);
       // texture from the cropped image region
       let tex = null;
@@ -631,11 +703,13 @@ export function generateMesh(styleId, src, p) {
       d = blur(d, smooth, 2);
       const gm = resample(blur(cm, Math.max(0.5, (cw / cols) * 0.5), 1), cols, rows);
       const gd = equalizeDepth(resample(d, cols, rows), gm, 0.5);
-      // distance to edge, in grid cells → inflation dome
+      // inflation dome: solve ∇²φ = -1 inside the outline (φ = 0 outside); √(2φ) is a
+      // smooth, crease-free "balloon" whose cross-section is round for every limb.
+      const dome = inflate(gm.data, cols, rows);
+      let maxDome = 0;
+      for (const v of dome) if (v > maxDome) maxDome = v;
       const dt = distanceTransform(gm, 0.5);
-      let maxDt = 0;
-      for (const v of dt.data) if (v > maxDt && v < 1e8) maxDt = v;
-      const edgeSoft = Math.max(2, maxDt * 0.35);
+      const edgeSoft = Math.max(2, maxDome * 0.35);
       const top = new Float32Array(cols * rows);
       const bottom = new Float32Array(cols * rows);
       const inside = new Uint8Array(cols * rows);
@@ -644,11 +718,10 @@ export function generateMesh(styleId, src, p) {
       for (let k = 0; k < top.length; k++) {
         if (gm.data[k] < 0.5) continue;
         inside[k] = 1;
-        const r = Math.min(1, dt.data[k] / Math.max(1, maxDt));
-        const dome = Math.sqrt(1 - (1 - r) * (1 - r)); // circular profile
+        const dm = dome[k] / Math.max(1e-6, maxDome);
         const edge = Math.min(1, dt.data[k] / edgeSoft);
         const depthTerm = gd.data[k] * Math.sqrt(edge);
-        const h = Math.max(minEdge, p.thickness * half * ((1 - p.detail) * dome + p.detail * (0.35 * dome + 0.65 * depthTerm)));
+        const h = Math.max(minEdge, p.thickness * half * ((1 - p.detail) * dm + p.detail * (0.35 * dm + 0.65 * depthTerm)));
         top[k] = h;
         bottom[k] = p.flatBack ? 0 : -h * 0.85;
       }

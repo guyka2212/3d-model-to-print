@@ -182,14 +182,14 @@ export function normalize(field, mask = null) {
 }
 
 /** Chamfer (3-4) distance transform from the mask edge, in pixels. */
-export function distanceTransform(mask, threshold = 0.5) {
+export function distanceTransform(mask, threshold = 0.5, borderIsOutside = true) {
   const { width: w, height: h } = mask;
   const INF = 1e9;
   const d = new Float32Array(w * h);
   for (let i = 0; i < w * h; i++) d[i] = mask.data[i] >= threshold ? INF : 0;
   // pixels on the image border count as touching the outside
-  for (let x = 0; x < w; x++) { d[x] = Math.min(d[x], mask.data[x] >= threshold ? 1 : 0); d[(h - 1) * w + x] = Math.min(d[(h - 1) * w + x], mask.data[(h - 1) * w + x] >= threshold ? 1 : 0); }
-  for (let y = 0; y < h; y++) { d[y * w] = Math.min(d[y * w], mask.data[y * w] >= threshold ? 1 : 0); d[y * w + w - 1] = Math.min(d[y * w + w - 1], mask.data[y * w + w - 1] >= threshold ? 1 : 0); }
+  if (borderIsOutside) for (let x = 0; x < w; x++) { d[x] = Math.min(d[x], mask.data[x] >= threshold ? 1 : 0); d[(h - 1) * w + x] = Math.min(d[(h - 1) * w + x], mask.data[(h - 1) * w + x] >= threshold ? 1 : 0); }
+  if (borderIsOutside) for (let y = 0; y < h; y++) { d[y * w] = Math.min(d[y * w], mask.data[y * w] >= threshold ? 1 : 0); d[y * w + w - 1] = Math.min(d[y * w + w - 1], mask.data[y * w + w - 1] >= threshold ? 1 : 0); }
   const a = 1, b = Math.SQRT2;
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
     const i = y * w + x; let v = d[i]; if (!v) continue;
@@ -332,4 +332,163 @@ export function convexHullMask(mask, threshold = 0.5) {
     out.data[y * w + x] = Math.min(1, Math.max(0, minD + 0.5)); // anti-aliased edge
   }
   return out;
+}
+
+/** The AI mask covers some background past the depth's own edge: give those pixels the depth of the nearest real subject pixel. */
+function fillOutside(field, m, m0, w, h) {
+  const out = Float32Array.from(field), done = new Uint8Array(w * h), q = [];
+  for (let i = 0; i < w * h; i++) if (m[i] >= 0.5) { done[i] = 1; q.push(i); }
+  for (let k = 0; k < q.length; k++) {
+    const i = q[k], x = i % w;
+    for (const j of [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, i - w, i + w]) {
+      if (j < 0 || j >= w * h || done[j] || m0[j] < 0.5) continue;
+      done[j] = 1; out[j] = out[i]; q.push(j);
+    }
+  }
+  return out;
+}
+
+/**
+ * Remove background "bleed" from AI depth along the subject's outline.
+ * A depth network's output near an edge is roughly a blur of subject depth and
+ * background depth: d = K*(m·s + (1-m)·bg). We estimate bg from clean background
+ * (a local plane, so tables and floors work), and from the halo the subject leaves
+ * on the background we measure both the blur radius and how far the AI mask sits
+ * from the depth's own edge. Then we subtract the background's share and divide by
+ * the blurred (aligned) mask, which gives back the subject's own depth right up to
+ * the edge, for any shape and thickness. A sharp depth map is left as it is.
+ * @param {{width,height,data}} depth  0..1, near = high
+ * @param {{width,height,data}} mask   0..1 subject mask (same size)
+ * @returns {{field, radius:number, shift:number}} radius -1 = no background to measure
+ */
+export function unbleedDepth(depth, mask, fixed = null) {
+  const { width: w, height: h } = depth;
+  const n = w * h, size = Math.max(w, h);
+  if (!fixed && size > 260) {
+    // measure on a small copy (fast), then correct once at full size
+    const f = 240 / size, sw = Math.max(8, Math.round(w * f)), sh = Math.max(8, Math.round(h * f));
+    const est = unbleedDepth(resample(depth, sw, sh), resample(mask, sw, sh));
+    if (est.radius <= 0) return { field: depth, radius: est.radius, shift: 0 };
+    return unbleedDepth(depth, mask, { radius: Math.max(1, Math.round(est.radius / f)), shift: Math.round(est.shift / f), passes: est.passes, bg: resample(est.bg, w, h).data });
+  }
+  const d = depth.data, m0 = Float32Array.from(mask.data, (v) => Math.min(1, Math.max(0, v)));
+  const maxR = Math.max(2, Math.round(size * 0.035));
+  const maxShift = Math.max(1, Math.round(size * 0.01));
+  const hard = { width: w, height: h, data: Float32Array.from(m0, (v) => (v >= 0.5 ? 1 : 0)) };
+  const dtOut = distanceTransform({ width: w, height: h, data: Float32Array.from(m0, (v) => (v >= 0.5 ? 0 : 1)) }, 0.5, false).data; // distance to the subject
+  const dtIn = distanceTransform(hard, 0.5).data;
+  // mask moved out (s > 0) or in (s < 0) by s pixels, anti-aliased
+  const shifted = (sft) => {
+    if (!sft) return m0;
+    const o = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const sd = m0[i] >= 0.5 ? dtIn[i] - 0.5 : 0.5 - dtOut[i]; // signed distance, + inside
+      o[i] = Math.min(1, Math.max(0, sd + sft + 0.5));
+    }
+    return o;
+  };
+
+  let bg = fixed && fixed.bg;
+  if (!bg) {
+    const wb = makeField(w, h), db = makeField(w, h);
+    let bgSum = 0, bgN = 0;
+    for (let i = 0; i < n; i++) if (m0[i] < 0.5 && dtOut[i] > 2.5 * maxR + maxShift) { wb.data[i] = 1; db.data[i] = d[i]; bgSum += d[i]; bgN++; }
+    if (bgN < n * 0.02) return { field: depth, radius: -1, shift: 0, bg: null }; // subject fills the frame: can't tell
+    const bgGlobal = bgSum / bgN;
+    const R = Math.max(4 * maxR, Math.round(size * 0.08));
+    // local plane fit (first-order normalised convolution), so a sloping table or
+    // floor is continued correctly under the subject instead of being averaged
+    const sc = 1 / size;
+    const X = (i) => (i % w) * sc, Y = (i) => ((i / w) | 0) * sc;
+    const mk = (f) => { const o = makeField(w, h); for (let i = 0; i < n; i++) if (wb.data[i]) o.data[i] = f(i); return blur(o, R, 2).data; };
+    const S1 = blur(wb, R, 2).data, Sx = mk(X), Sy = mk(Y), Sxx = mk((i) => X(i) * X(i)), Sxy = mk((i) => X(i) * Y(i)), Syy = mk((i) => Y(i) * Y(i));
+    const Sd = blur(db, R, 2).data, Sxd = mk((i) => X(i) * d[i]), Syd = mk((i) => Y(i) * d[i]);
+    const det3 = (a) => a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    bg = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const s1 = S1[i];
+      if (s1 < 0.02) { bg[i] = bgGlobal; continue; }
+      const x = X(i), y = Y(i); // moments centred on this pixel → plane value here
+      const mx = Sx[i] - x * s1, my = Sy[i] - y * s1;
+      const mxx = Sxx[i] - 2 * x * Sx[i] + x * x * s1, myy = Syy[i] - 2 * y * Sy[i] + y * y * s1;
+      const mxy = Sxy[i] - x * Sy[i] - y * Sx[i] + x * y * s1;
+      const md = Sd[i], mxd = Sxd[i] - x * Sd[i], myd = Syd[i] - y * Sd[i];
+      const D = det3([[s1, mx, my], [mx, mxx, mxy], [my, mxy, myy]]);
+      const v = Math.abs(D) < 1e-14 * s1 * s1 * s1 ? NaN : det3([[md, mx, my], [mxd, mxx, mxy], [myd, mxy, myy]]) / D;
+      bg[i] = Number.isFinite(v) ? v : md / s1;
+    }
+  }
+  // subject depth range, from pixels well inside
+  let lo = Infinity, hi = -Infinity;
+  for (let i = 0; i < n; i++) if (dtIn[i] > maxR * 2) { lo = Math.min(lo, d[i]); hi = Math.max(hi, d[i]); }
+  if (!(hi > lo)) for (let i = 0; i < n; i++) if (m0[i] >= 0.5) { lo = Math.min(lo, d[i]); hi = Math.max(hi, d[i]); }
+  if (!(hi > lo)) return { field: depth, radius: 0, shift: 0, bg: { width: w, height: h, data: bg } };
+  const pad = (hi - lo) * 2;
+
+  const correct = (r, m, passes = 2) => {
+    if (r < 1) return d;
+    const bgBl = blur({ width: w, height: h, data: Float32Array.from(bg, (v, i) => (1 - m[i]) * v) }, r, passes).data;
+    const mBl = blur({ width: w, height: h, data: m }, r, passes).data;
+    const out = Float32Array.from(d);
+    for (let i = 0; i < n; i++) {
+      if (m[i] < 0.5 || mBl[i] > 0.995) continue; // (the hypothesis mask; outside m0 it only matters for scoring)
+      let v = (d[i] - bgBl[i]) / Math.max(mBl[i], 0.2);
+      // the subject is never much farther away than its own farthest visible part
+      // (this also stops a too-loose mask from "explaining" background as subject)
+      v = Math.min(hi + pad, Math.max(lo - (hi - lo) * 0.8, v));
+      const t = Math.min(1, Math.max(0, (mBl[i] - 0.12) / 0.25)); // very thin parts: less certain
+      out[i] = t * v + (1 - t) * Math.max(d[i], v);
+    }
+    return out;
+  };
+  const finish = (field, sft) => (sft < 0 ? fillOutside(field, shifted(sft), m0, w, h) : field);
+  if (fixed) return { field: { width: w, height: h, data: finish(correct(fixed.radius, shifted(fixed.shift), fixed.passes), fixed.shift) }, radius: fixed.radius, shift: fixed.shift, passes: fixed.passes, bg: { width: w, height: h, data: bg } };
+
+  // test band: the halo outside the subject plus the strip just inside it (the
+  // inside strip tells "edge further out, small blur" from "edge further in, big blur")
+  const band = [];
+  for (let i = 0; i < n; i++) {
+    if (m0[i] < 0.5 ? dtOut[i] > maxShift + 0.5 && dtOut[i] <= maxR * 1.5 + maxShift : dtIn[i] <= maxR * 1.5 + maxShift) band.push(i);
+  }
+  if (band.length < 20) return { field: depth, radius: 0, shift: 0, bg: { width: w, height: h, data: bg } };
+  const masks = new Map();
+  const maskFor = (sft) => { if (!masks.has(sft)) masks.set(sft, shifted(sft)); return masks.get(sft); };
+  const cache = new Map();
+  const score = (r, sft, passes) => {
+    const key = r + ',' + sft + ',' + passes;
+    if (cache.has(key)) return cache.get(key);
+    const m = maskFor(sft);
+    const s = correct(r, m, passes);
+    // what the network would have produced from this corrected depth
+    const comp = Float32Array.from(s, (v, i) => m[i] * v + (1 - m[i]) * bg[i]);
+    const pred = r < 1 ? comp : blur({ width: w, height: h, data: comp }, r, passes).data;
+    let err = 0;
+    for (const i of band) { const e = d[i] - pred[i]; err += e * e; }
+    const res = { err, radius: r, shift: sft, passes, field: s };
+    cache.set(key, res);
+    return res;
+  };
+  const radii = [0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 19, 24, 30, 38].filter((x) => x <= maxR);
+  let best = score(0, 0, 2);
+  // coordinate descent over blur radius, blur shape (box passes) and mask offset
+  for (let round = 0; round < 2; round++) {
+    const before = best;
+    for (const r of radii) { const c = score(r, best.shift, best.passes); if (c.err < best.err * 0.995) best = c; }
+    // compare blur shapes at the same spread (a box of radius r, p passes has σ ∝ r·√p)
+    if (best.radius >= 1) {
+      const b0 = best;
+      for (const ps of [1, 2, 3]) {
+        const rc = Math.round(b0.radius * Math.sqrt(b0.passes / ps));
+        for (const r of [rc - 1, rc, rc + 1]) if (r >= 1 && r <= maxR) { const c = score(r, b0.shift, ps); if (c.err < best.err * 0.995) best = c; }
+      }
+    }
+    // offsets trade off against the radius (edge further in ≈ more blur), so retry nearby radii
+    { const b0 = best;
+      for (let sft = -maxShift; sft <= maxShift; sft++) for (let r = Math.max(1, b0.radius - 1); r <= Math.min(maxR, b0.radius + 2); r++) {
+        const c = score(r, sft, b0.passes); if (c.err < best.err * 0.995) best = c;
+      } }
+    if (best === before) break;
+  }
+  if (best.radius < 1) return { field: depth, radius: 0, shift: 0, bg: { width: w, height: h, data: bg } };
+  return { field: { width: w, height: h, data: finish(best.field, best.shift) }, radius: best.radius, shift: best.shift, passes: best.passes, bg: { width: w, height: h, data: bg } };
 }
