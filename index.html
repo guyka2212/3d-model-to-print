@@ -96,6 +96,7 @@
       <div id="viewer" class="viewer"></div>
       <div class="viewer-tools">
         <div class="seg" id="viewMode">
+          <button data-mode="color" title="The colours from the photo">Colour</button>
           <button data-mode="solid" class="on">Solid</button>
           <button data-mode="overhang" title="Red = needs support">Overhangs</button>
           <button data-mode="lithophane" title="Simulate light shining through">Backlit</button>
@@ -169,6 +170,11 @@
         <div class="dlg-left">
           <img id="dlgShot" alt="Model preview" />
           <div id="dlgSummary" class="summary"></div>
+          <div id="dlgColors" class="colors hidden">
+            <label>Colours<select id="colorCount"></select></label>
+            <div id="palette" class="palette"></div>
+            <p id="colorHint" class="muted small"></p>
+          </div>
         </div>
         <div class="dlg-right">
           <div id="dlgWarnings"></div>

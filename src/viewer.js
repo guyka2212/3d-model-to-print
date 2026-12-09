@@ -2,6 +2,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { toCreasedNormals } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { nearestColor } from './mesh/color.js';
 
 export class Viewer {
   constructor(container) {
@@ -130,6 +131,23 @@ export class Viewer {
       this.mesh.material = new THREE.MeshBasicMaterial({ vertexColors: true });
       this.scene.background.set(0x05070a);
       return;
+    } else if (this.mode === 'color' && g.getAttribute('pcolor')) {
+      // the photo's colours, or (while choosing filaments) the nearest filament colour
+      const pc = g.getAttribute('pcolor');
+      let colors = pc.array;
+      if (this.palette) {
+        colors = new Float32Array(pc.array.length);
+        const c = [0, 0, 0];
+        for (let i = 0; i < pc.count; i++) {
+          c[0] = pc.array[i * 3]; c[1] = pc.array[i * 3 + 1]; c[2] = pc.array[i * 3 + 2];
+          colors.set(this.palette[nearestColor(this.palette, c)], i * 3);
+        }
+      }
+      // vertex colours are sRGB; the renderer works in linear light
+      const linear = new Float32Array(colors.length);
+      for (let i = 0; i < colors.length; i++) { const v = colors[i]; linear[i] = v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }
+      g.setAttribute('color', new THREE.BufferAttribute(linear, 3));
+      m.vertexColors = true; m.color.set(0xffffff);
     } else {
       m.vertexColors = false; m.color.copy(this.color);
     }
@@ -159,7 +177,13 @@ export class Viewer {
     this.camera.position.copy(t).add(v);
   }
 
+  /** Show the model in these filament colours (null = the photo's colours). */
+  setPalette(palette) { this.palette = palette; if (this.mode === 'color') this.applyMode(); }
+
+  hasColors() { return !!this.mesh?.geometry.getAttribute('pcolor'); }
+
   screenshot() {
+    this.renderer.render(this.scene, this.camera);
     return this.renderer.domElement.toDataURL('image/png');
   }
 }

@@ -17,6 +17,11 @@ Nothing is uploaded to a server. Images, models and AI inference all stay on the
   - **Rebuild as a real 3D box** (on by default): when the photo shows 2–3 sides of a box, it works out the box's true depth from how the faces meet at right angles (or from the hexagon outline), and builds a complete cuboid that stands on its bottom face, not a one-sided relief. In "3D object", a box-like photo shows a hint to switch to this style.
   - **Cleaner cut-outs**: the AI depth is used to fix the background mask. Cast shadows that sit at floor/wall depth are removed, and missing bites in front of the background are added back. Large holes such as a donut hole or a mug handle stay open.
   - Small images are upscaled before processing, so cut-out outlines stay smooth.
+- **Colour models**: every style (except the lithophane) takes its colours from the photo, shown in the **Colour** view.
+  - Shadows and shading are taken out of the colours (a Retinex method guided by the AI depth), so a side of a box in shadow doesn't print darker than the rest.
+  - The rebuilt 3D box gets the photo on every side; hidden sides borrow the opposite side's colours.
+  - Colours of imported models are kept too: vertex colours (OBJ, PLY, GLB), part colours (GLB, 3MF, STEP) and textures (GLB, including the 360° online models).
+- **Multi-colour printing**: in the Print dialog, pick 2–8 colours (AMS, MMU or tool changer). The model's colours are reduced to that many clearly different filament colours, and the slicer file comes already painted (Bambu Studio / OrcaSlicer `paint_color`, PrusaSlicer `mmu_segmentation`, standard 3MF colour groups). The OBJ export keeps the full colours as vertex colours.
 - **Optional 360° models via an online service** (Meshy or Tripo): a complete model including the back and sides. This is the only feature that uploads anything: your image goes to the service you pick, using your own API key and credits. The key is kept only in your browser if you tick "remember". If a service blocks direct browser requests, deploy the tiny free proxy in `proxy/cloudflare-worker.js` and paste its URL under Advanced.
 - **Accepted inputs**: PNG, JPG, WebP, BMP, GIF, AVIF, SVG (or paste from the clipboard), plus 3D models: **STL, STEP/STP, IGES, BREP** (via OpenCascade WASM), **OBJ, 3MF, PLY, GLB/GLTF**
 - **Printer-aware settings**: about 40 printers (Bambu Lab, Prusa, Creality, Elegoo, Anycubic, QIDI, Sovol, Voron, UltiMaker, Artillery, or custom) × nozzle × filament (PLA, PETG, ABS, ASA, TPU, PA-CF…) × quality × purpose. The engine picks layer height, walls, infill, temperatures, speeds (capped by the hotend's volumetric flow), retraction, and supports and brim based on the overhangs and bed contact it measures on the model.
@@ -47,9 +52,9 @@ AI model weights (about 50–200 MB) download from the Hugging Face Hub the firs
 
 ## Fidelity tests
 
-`tools/fidelity/` checks how close the 3D model is to the photographed object, over 12 test objects (box, carton, can, cone, donut, mug, figure, mushroom, car, house…):
+`tools/fidelity/` checks how close the 3D model is to the photographed object, over 12 test objects (box, carton, can, cone, donut, mug, figure, mushroom, car, house…), several of them painted in more than one colour:
 
-- `npm run fidelity` renders each object with known geometry, simulates the AI's depth and mask, builds the mesh and reports outline IoU, shape error, rim error and surface-normal error. Add `--png` to write side-by-side images to `tools/fidelity/out/`.
+- `npm run fidelity` renders each object with known geometry, simulates the AI's depth and mask, builds the mesh and reports outline IoU, shape error, rim error, surface-normal error and colour error (against the object's true, unlit colours). Add `--png` to write side-by-side images to `tools/fidelity/out/`.
 - To test with the **real** in-browser AI: `node tools/fidelity/make-photos.mjs`, then `npm run build && npx vite preview --port 4173` and `node tools/fidelity/real-ai.cjs` (downloads the models from Hugging Face), then `PF_REAL=tools/fidelity/real npm run fidelity`.
 
 ## Project layout

@@ -13,6 +13,7 @@ import {
 } from './image/process.js';
 import { MODEL_EXTS, loadModelFile } from './io/importers.js';
 import { weld, toSTL, toOBJ, to3MF, buildSlicerPackage, settingsSheet, download, fmtTime } from './io/exporters.js';
+import { filamentPalette, hex, colorName } from './mesh/color.js';
 import { estimateDepth, removeBackground, detectDevice } from './ai/client.js';
 import { PROVIDERS, cloudImageTo3D } from './cloud/providers.js';
 
@@ -307,7 +308,7 @@ async function runGenerate({ cloudRequest = false } = {}) {
     busy('Building the 3D mesh…');
     await nextFrame();
     const t0 = performance.now();
-    const { positions, indices, cuboid } = generateMesh(style.id, { imageData: state.image.imageData, depth, mask }, p);
+    const { positions, indices, cuboid, colors } = generateMesh(style.id, { imageData: state.image.imageData, depth, mask }, p);
     if (cuboid) toast(`Rebuilt as a full 3D box: ${cuboid.size.map((v) => v.toFixed(0)).join(' × ')} mm.`);
     else if (style.id === 'box' && p.solid3d && p.convex) toast("Couldn't see 2–3 clear sides of a box, so a relief of the visible side was made instead.", true);
     if (style.id === 'object' && !state._boxHint && mask && looksLikeBox(mask)) {
@@ -317,6 +318,7 @@ async function runGenerate({ cloudRequest = false } = {}) {
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(positions, 3));
     g.setIndex(new THREE.BufferAttribute(indices, 1));
+    if (colors) g.setAttribute('pcolor', new THREE.BufferAttribute(colors, 3));
     state.base = g;
     placeModel(!state.placed || state.source !== 'image' || state._lastStyle !== style.id);
     state._lastStyle = style.id;
@@ -411,6 +413,8 @@ function placeModel(reframe) {
   state.placed = g;
   const flat = state.source === 'image' && (state.style === 'lowpoly' || state.style === 'voxel');
   viewer.setModel(g, { flat });
+  if (viewer.hasColors() && viewer.mode === 'solid' && !state._colorOff) setMode('color');
+  else if (!viewer.hasColors() && viewer.mode === 'color') setMode('solid');
   state.analysis = analyzeGeometry(g, getMaterial($('material').value).maxOverhangAngle);
   $('transformCard').classList.remove('hidden');
   $('printBtn').disabled = false;
@@ -495,11 +499,12 @@ $('autoOrient').onclick = async () => {
 };
 
 // ------------------------------------------------------------------ viewer toolbar
-function setMode(mode) {
+function setMode(mode, byUser = false) {
+  if (byUser) state._colorOff = mode === 'solid';
   viewer.setMode(mode);
   document.querySelectorAll('#viewMode button').forEach((b) => b.classList.toggle('on', b.dataset.mode === mode));
 }
-document.querySelectorAll('#viewMode button').forEach((b) => (b.onclick = () => setMode(b.dataset.mode)));
+document.querySelectorAll('#viewMode button').forEach((b) => (b.onclick = () => setMode(b.dataset.mode, true)));
 document.querySelectorAll('#viewCams button').forEach((b) => (b.onclick = () => viewer.view(b.dataset.view)));
 
 // ------------------------------------------------------------------ print dialog
@@ -529,13 +534,50 @@ function openPrint() {
   $('dlgNotes').innerHTML = s.notes.map((n) => `<li>${n}</li>`).join('') || '<li>Standard settings for this printer and filament.</li>';
   $('dlgHowTo').innerHTML = `<b>After downloading:</b> ${slicer.howTo}`;
   $('exportBtn').textContent = `⬇️ Export for ${slicer.name}`;
+  setupColors(printer, slicer);
   $('printDialog').showModal();
 }
+
+// ------------------------------------------------------------------ multi-colour printing
+let colorMesh = null, paint = null;
+function setupColors(printer, slicer) {
+  const has = viewer.hasColors();
+  $('dlgColors').classList.toggle('hidden', !has);
+  paint = null;
+  if (!has) { viewer.setPalette(null); return; }
+  if (!colorMesh || colorMesh.src !== state.placed) colorMesh = { src: state.placed, mesh: weld(state.placed), cache: {} };
+  const sel = $('colorCount');
+  const def = state.colorCount ?? (slicer.format === 'cura' ? 1 : printer.firmware === 'bambu' ? 4 : 1);
+  sel.innerHTML = [1, 2, 3, 4, 5, 6, 7, 8].map((n) => `<option value="${n}">${n === 1 ? 'One colour (single filament)' : `${n} colours (AMS / MMU / tool changer)`}</option>`).join('');
+  sel.value = String(def);
+  sel.onchange = () => { state.colorCount = +sel.value; updateColors(slicer); };
+  updateColors(slicer);
+}
+function updateColors(slicer) {
+  const n = +$('colorCount').value;
+  if (n <= 1) {
+    paint = null;
+    viewer.setPalette(null);
+    $('palette').innerHTML = '';
+    $('colorHint').textContent = 'Prints in one filament. Pick 2–8 colours if your printer has an AMS, MMU or tool changer.';
+  } else {
+    paint = colorMesh.cache[n] || (colorMesh.cache[n] = filamentPalette(colorMesh.mesh, n));
+    viewer.setPalette(paint.palette);
+    const tot = paint.areas.reduce((a, b) => a + b, 0);
+    $('palette').innerHTML = paint.palette.map((c, i) => `<div class="sw"><i style="background:${hex(c)}"></i>Filament ${i + 1}: ${colorName(c)} <span class="muted">${hex(c)} · ${Math.round((paint.areas[i] / tot) * 100)}%</span></div>`).join('');
+    $('colorHint').textContent = slicer.format === 'cura'
+      ? "Cura can't read painted colours, so the Cura file prints in one colour. The 3MF and OBJ buttons below keep the colours."
+      : `The file comes already painted with these ${paint.palette.length} filaments. Set the same colours in your slicer's filament list.`;
+    if (paint.palette.length < n) $('colorHint').textContent = `This model only has ${paint.palette.length} clearly different colours. ` + $('colorHint').textContent;
+  }
+  $('dlgShot').src = viewer.screenshot();
+}
+$('printDialog').addEventListener('close', () => viewer.setPalette(null));
 $('printBtn').onclick = openPrint;
 
 function meshForExport() {
   busy('Preparing the file…');
-  return weld(state.placed);
+  return colorMesh && colorMesh.src === state.placed ? colorMesh.mesh : weld(state.placed);
 }
 
 $('exportBtn').onclick = async () => {
@@ -545,7 +587,7 @@ $('exportBtn').onclick = async () => {
     busy('Packing slicer file…');
     await nextFrame();
     const mesh = meshForExport();
-    const pkg = buildSlicerPackage({ mesh, name: state.name, s: lastExport.s, printer: lastExport.printer, material: lastExport.material, slicer: lastExport.slicer, analysis: state.analysis, stylesName: lastExport.styleName });
+    const pkg = buildSlicerPackage({ mesh, name: state.name, s: lastExport.s, printer: lastExport.printer, material: lastExport.material, slicer: lastExport.slicer, analysis: state.analysis, stylesName: lastExport.styleName, paint });
     download(pkg.data, pkg.filename, pkg.mime);
     toast(`Downloaded ${pkg.filename}. Open it in ${lastExport.slicer.name}.`);
   } catch (e) {
@@ -559,7 +601,7 @@ document.querySelectorAll('[data-raw]').forEach((b) => (b.onclick = async () => 
   const base = state.name.replace(/[^a-z0-9_-]+/gi, '_') || 'model';
   if (kind === 'txt') {
     const { s, printer, material, slicer, styleName } = lastExport;
-    download(settingsSheet({ s, printer, material, slicer, name: state.name, analysis: state.analysis, stylesName: styleName }), `${base}_settings.txt`, 'text/plain');
+    download(settingsSheet({ s, printer, material, slicer, name: state.name, analysis: state.analysis, stylesName: styleName, paint }), `${base}_settings.txt`, 'text/plain');
     return;
   }
   await nextFrame();
@@ -567,7 +609,7 @@ document.querySelectorAll('[data-raw]').forEach((b) => (b.onclick = async () => 
   const p = lastExport.printer;
   if (kind === 'stl') download(toSTL(mesh, base), `${base}.stl`, 'model/stl');
   if (kind === 'obj') download(toOBJ(mesh, base), `${base}.obj`, 'text/plain');
-  if (kind === '3mf') download(to3MF(mesh, base, [p.bed[0] / 2, p.bed[1] / 2]), `${base}.3mf`, 'model/3mf');
+  if (kind === '3mf') download(to3MF(mesh, base, [p.bed[0] / 2, p.bed[1] / 2], paint), `${base}.3mf`, 'model/3mf');
   idle();
 }));
 

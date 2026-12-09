@@ -24,11 +24,11 @@ const REAL = process.env.PF_REAL || '', REALQ = process.env.PF_REALQ || 'best';
 const OUT = new URL('./out/', import.meta.url).pathname;
 execFileSync('mkdir', ['-p', OUT]);
 
-function rasterise(positions, res) {
+function rasterise(positions, res, colors = null) {
   let x1 = -Infinity, y1 = -Infinity;
   for (let i = 0; i < positions.length; i += 3) { x1 = Math.max(x1, positions[i]); y1 = Math.max(y1, positions[i + 1]); }
   const gw = Math.ceil(x1 / res) + 2, gh = Math.ceil(y1 / res) + 2;
-  const z = new Float32Array(gw * gh).fill(-1);
+  const z = new Float32Array(gw * gh).fill(-1), col = colors ? new Float32Array(gw * gh * 3) : null;
   for (let t = 0; t < positions.length; t += 9) {
     const ax = positions[t] / res, ay = positions[t + 1] / res, az = positions[t + 2];
     const bx = positions[t + 3] / res, by = positions[t + 4] / res, bz = positions[t + 5];
@@ -41,10 +41,10 @@ function rasterise(positions, res) {
         const w1 = ((by - cy) * (px - cx) + (cx - bx) * (py - cy)) / den, w2 = ((cy - ay) * (px - cx) + (ax - cx) * (py - cy)) / den, w3 = 1 - w1 - w2;
         if (w1 < -1e-6 || w2 < -1e-6 || w3 < -1e-6) continue;
         const zz = w1 * az + w2 * bz + w3 * cz;
-        if (zz > z[y * gw + x]) z[y * gw + x] = zz;
+        if (zz > z[y * gw + x]) { z[y * gw + x] = zz; if (col) for (let q = 0; q < 3; q++) col[(y * gw + x) * 3 + q] = w1 * colors[t + q] + w2 * colors[t + 3 + q] + w3 * colors[t + 6 + q]; }
       }
   }
-  return { gw, gh, z };
+  return { gw, gh, z, col };
 }
 
 function shade(hmm, ok, gw, gh, res, color) {
@@ -71,7 +71,7 @@ function evaluate(name, style, pOverride = JSON.parse(process.env.PF_P || "{}"))
     const gth = new Float32Array(readFileSync(`${REAL}/photos/${name}.gt`).buffer.slice(0));
     const msk = new Float32Array(NN * NN), hh = new Float32Array(NN * NN).fill(NaN);
     for (let i = 0; i < gth.length; i++) if (gth[i] > -1e8) { msk[i] = 1; hh[i] = gth[i]; }
-    gt = { N: NN, h: hh, mask: msk, photo: new Uint8ClampedArray(readFileSync(`${REAL}/photos/${name}.rgba`).buffer.slice(0)) };
+    gt = { N: NN, h: hh, mask: msk, photo: new Uint8ClampedArray(readFileSync(`${REAL}/photos/${name}.rgba`).buffer.slice(0)), alb: existsSync(`${REAL}/photos/${name}.alb`) ? new Uint8ClampedArray(readFileSync(`${REAL}/photos/${name}.alb`).buffer.slice(0)) : null };
     const f32 = (file) => new Float32Array(readFileSync(file).buffer.slice(0));
     depth = resample({ width: j.dw, height: j.dh, data: f32(`${REAL}/ai/${name}_${REALQ}.depth`) }, NN, NN).data;
     mask = resample({ width: j.mw, height: j.mh, data: f32(`${REAL}/ai/${name}_ai.mask`) }, NN, NN).data;
@@ -88,6 +88,8 @@ function evaluate(name, style, pOverride = JSON.parse(process.env.PF_P || "{}"))
   const positions = new Float32Array(gmesh.indices.length * 3);
   for (let t = 0; t < gmesh.indices.length; t++) positions.set(gmesh.positions.subarray(gmesh.indices[t] * 3, gmesh.indices[t] * 3 + 3), t * 3);
   const ms = Date.now() - t0;
+  let colorsX = null;
+  if (gmesh.colors) { colorsX = new Float32Array(gmesh.indices.length * 3); for (let t = 0; t < gmesh.indices.length; t++) colorsX.set(gmesh.colors.subarray(gmesh.indices[t] * 3, gmesh.indices[t] * 3 + 3), t * 3); }
   if (gmesh.cuboid) {
     // box mode rebuilt a whole cuboid: a front-view comparison doesn't apply, report its proportions
     const z = gmesh.cuboid.size;
@@ -100,10 +102,10 @@ function evaluate(name, style, pOverride = JSON.parse(process.env.PF_P || "{}"))
   x0 = Math.max(0, x0 - 4); y0 = Math.max(0, y0 - 4); x1 = Math.min(N - 1, x1 + 4); y1 = Math.min(N - 1, y1 + 4);
   const cw = x1 - x0 + 1, ch = y1 - y0 + 1;
   const res = p.width / 160;
-  const { gw, gh, z } = rasterise(positions, res);
+  const { gw, gh, z, col } = rasterise(positions, res, colorsX);
   const mmPerPx = p.width / (cw - 1);
   // sample ground truth on the raster grid
-  const gtz = new Float32Array(gw * gh).fill(NaN), gin = new Uint8Array(gw * gh);
+  const gtz = new Float32Array(gw * gh).fill(NaN), gin = new Uint8Array(gw * gh), gpx = new Int32Array(gw * gh).fill(-1);
   let gmin = Infinity;
   for (let i = 0; i < N * N; i++) if (gt.mask[i]) gmin = Math.min(gmin, gt.h[i]);
   const extentMm = (2 * 1.15 / N) / mmPerPx; // scene units per px → mm conversion factor
@@ -111,7 +113,7 @@ function evaluate(name, style, pOverride = JSON.parse(process.env.PF_P || "{}"))
     const px = Math.round(x0 + ((x + 0.5) * res) / mmPerPx), py = Math.round(y0 + (ch - 1) - ((y + 0.5) * res) / mmPerPx);
     if (px < 0 || py < 0 || px >= N || py >= N) continue;
     const i = py * N + px;
-    if (gt.mask[i]) { gin[y * gw + x] = 1; gtz[y * gw + x] = (gt.h[i] - gmin) / extentMm; } // mm at true scale
+    if (gt.mask[i]) { gin[y * gw + x] = 1; gtz[y * gw + x] = (gt.h[i] - gmin) / extentMm; gpx[y * gw + x] = i; } // mm at true scale
   }
   // footprint IoU
   let I = 0, Un = 0;
@@ -142,11 +144,21 @@ function evaluate(name, style, pOverride = JSON.parse(process.env.PF_P || "{}"))
     const d = (n1[0] * n2[0] + n1[1] * n2[1] + 1) / (Math.hypot(...n1) * Math.hypot(...n2));
     ang += Math.acos(Math.min(1, d)) * 180 / Math.PI; na++;
   }
+  // colour error vs the object's true colour (no lighting), away from the outline
+  // (one overall brightness gain is allowed: a photo's exposure is arbitrary)
+  let ce = 0, nc = 0;
+  if (col && gt.alb) {
+    const use = both.filter((k) => dist[k] >= 3 && gpx[k] >= 0);
+    let sab = 0, sbb = 0;
+    for (const k of use) for (let q = 0; q < 3; q++) { const m = col[k * 3 + q] * 255; sab += m * gt.alb[gpx[k] * 3 + q]; sbb += m * m; }
+    const gain = sbb > 0 ? sab / sbb : 1;
+    for (const k of use) for (let q = 0; q < 3; q++) { ce += Math.abs(Math.min(255, col[k * 3 + q] * 255 * gain) - gt.alb[gpx[k] * 3 + q]); nc++; }
+  }
   // depth scale from defaults: true depth range vs model's
   let zmn = Infinity, zmx = -Infinity; for (const k of both) { zmn = Math.min(zmn, z[k]); zmx = Math.max(zmx, z[k]); }
   const r = {
     scene: name, style, iou: I / Un, shape: Math.sqrt(e2 / n) / R * 100, rim: Math.sqrt(er2 / Math.max(1, nr)) / R * 100,
-    normal: ang / Math.max(1, na), depthRatio: (zmx - zmn) / R, tris: positions.length / 9, ms,
+    normal: ang / Math.max(1, na), color: nc ? ce / nc : NaN, depthRatio: (zmx - zmn) / R, tris: positions.length / 9, ms,
   };
   if (png) {
     const okG = new Uint8Array(z.length); for (let k = 0; k < z.length; k++) okG[k] = gin[k];
@@ -156,6 +168,14 @@ function evaluate(name, style, pOverride = JSON.parse(process.env.PF_P || "{}"))
     const W2 = gw * 2 + 8, img = new Uint8Array(W2 * gh * 3).fill(255);
     for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) for (let ch2 = 0; ch2 < 3; ch2++) {
       img[(y * W2 + x) * 3 + ch2] = A[(y * gw + x) * 3 + ch2]; img[(y * W2 + x + gw + 8) * 3 + ch2] = B[(y * gw + x) * 3 + ch2];
+    }
+    if (col && gt.alb) { // colour check: model colours | true colours
+      const C = new Uint8Array(W2 * gh * 3).fill(255);
+      for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) { const k = y * gw + x, row = gh - 1 - y;
+        if (z[k] > 0) for (let q = 0; q < 3; q++) C[(row * W2 + x) * 3 + q] = col[k * 3 + q] * 255;
+        if (gpx[k] >= 0) for (let q = 0; q < 3; q++) C[(row * W2 + x + gw + 8) * 3 + q] = gt.alb[gpx[k] * 3 + q]; }
+      writeFileSync(`${OUT}${name}_${style}_col.rgb`, C);
+      execFileSync('python3', ['-c', `from PIL import Image;Image.frombytes('RGB',(${W2},${gh}),open('${OUT}${name}_${style}_col.rgb','rb').read()).resize((${W2 * 2},${gh * 2})).save('${OUT}${name}_${style}_col.png')`]);
     }
     const raw = `${OUT}${name}_${style}.rgb`;
     writeFileSync(raw, img);
@@ -168,9 +188,9 @@ const names = (only ? only.split(',') : Object.keys(SCENES)).filter((nm) => !REA
 const rows = [];
 for (const nm of names) for (const st of styleArg ? [styleArg] : SCENES[nm].style) rows.push(evaluate(nm, st));
 const f = (v, d = 1) => v.toFixed(d).padStart(6);
-console.log('scene     style      IoU%   shape%  rim%   normal°  depthRatio');
-for (const r of rows) console.log(r.cuboid ? `${r.scene.padEnd(9)} ${r.style.padEnd(9)}  full 3D box, ${r.cuboid}` : `${r.scene.padEnd(9)} ${r.style.padEnd(9)} ${f(r.iou * 100)} ${f(r.shape)} ${f(r.rim)} ${f(r.normal)}   ${f(r.depthRatio, 2)}`);
+console.log('scene     style      IoU%   shape%  rim%   normal°  depthRatio colourErr');
+for (const r of rows) console.log(r.cuboid ? `${r.scene.padEnd(9)} ${r.style.padEnd(9)}  full 3D box, ${r.cuboid}` : `${r.scene.padEnd(9)} ${r.style.padEnd(9)} ${f(r.iou * 100)} ${f(r.shape)} ${f(r.rim)} ${f(r.normal)}   ${f(r.depthRatio, 2)}  ${f(r.color)}`);
 const scored = rows.filter((r) => !r.cuboid);
 const avg = (k) => scored.reduce((a, r) => a + r[k], 0) / Math.max(1, scored.length);
-console.log(`AVERAGE             ${f(avg('iou') * 100)} ${f(avg('shape'))} ${f(avg('rim'))} ${f(avg('normal'))}`);
+console.log(`AVERAGE             ${f(avg('iou') * 100)} ${f(avg('shape'))} ${f(avg('rim'))} ${f(avg('normal'))}           ${f(avg('color'))}`);
 writeFileSync(OUT + 'last.json', JSON.stringify(rows, null, 1));

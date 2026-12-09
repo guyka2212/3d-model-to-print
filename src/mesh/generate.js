@@ -3,6 +3,8 @@
 import {
   resample, luminance, blur, normalize, distanceTransform, makeField, equalizeDepth, textureDetail, convexHullMask, unbleedDepth, refineMaskWithDepth,
 } from '../image/process.js';
+import { photoColors, evenLighting, gridSampler, colorHeightfield } from './color.js';
+export { filamentPalette, hex, colorName } from './color.js';
 
 export const STYLES = [
   {
@@ -13,7 +15,7 @@ export const STYLES = [
       { key: 'width', label: 'Width (mm)', min: 20, max: 250, step: 1, value: 80 },
       { key: 'depthPct', label: 'Depth (% of width)', min: 5, max: 120, step: 5, value: 50 },
       { key: 'base', label: 'Back plate thickness (mm)', min: 0.8, max: 10, step: 0.2, value: 2 },
-      { key: 'equalize', label: 'Spread depth over subject', min: 0, max: 1, step: 0.05, value: 0.3 },
+      { key: 'equalize', label: 'Spread depth over subject', min: 0, max: 1, step: 0.05, value: 0 },
       { key: 'texture', label: 'Surface texture from photo (mm)', min: 0, max: 2, step: 0.1, value: 0.4 },
       { key: 'resolution', label: 'Detail (grid)', min: 60, max: 360, step: 10, value: 220 },
       { key: 'smoothing', label: 'Smoothing', min: 0, max: 6, step: 0.5, value: 2 },
@@ -118,6 +120,9 @@ export const STYLES = [
     ],
   },
 ];
+
+// every style but the lithophane carries the photo's colours
+for (const st of STYLES) if (st.id !== 'lithophane') st.params.push({ key: 'evenLight', label: 'Colours: remove shadows and shading of the photo', type: 'checkbox', value: true });
 
 export function defaultParams(styleId) {
   const s = STYLES.find((x) => x.id === styleId);
@@ -236,18 +241,21 @@ export function buildHeightfieldSolid({ cols, rows, cell, top, bottom, inside, e
 }
 
 /** Blocky columns. heights[k] = 0 means empty. */
-function buildVoxels({ cols, rows, block, heights }) {
+function buildVoxels({ cols, rows, block, heights, colorAt = null }) {
   const pos = [];
   const idx = [];
+  const col = [];
+  let cc = [0.8, 0.8, 0.8];
   const quad = (p) => { // p: 4 points CCW seen from outside
     const b = pos.length / 3;
-    for (const v of p) pos.push(v[0], v[1], v[2]);
+    for (const v of p) { pos.push(v[0], v[1], v[2]); col.push(cc[0], cc[1], cc[2]); }
     idx.push(b, b + 1, b + 2, b, b + 2, b + 3);
   };
   const H = (i, j) => (i < 0 || j < 0 || i >= cols || j >= rows ? 0 : heights[j * cols + i]);
   for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) {
     const h = H(i, j);
     if (h <= 0) continue;
+    if (colorAt) cc = colorAt(i, j);
     const x0 = i * block, x1 = x0 + block;
     const y1 = (rows - j) * block, y0 = y1 - block;
     quad([[x0, y0, h], [x1, y0, h], [x1, y1, h], [x0, y1, h]]); // top
@@ -258,7 +266,7 @@ function buildVoxels({ cols, rows, block, heights }) {
     if ((n = H(i + 1, j)) < h) quad([[x1, y0, n], [x1, y1, n], [x1, y1, h], [x1, y0, h]]); // +X
     if ((n = H(i - 1, j)) < h) quad([[x0, y1, n], [x0, y0, n], [x0, y0, h], [x0, y1, h]]); // -X
   }
-  return { positions: new Float32Array(pos), indices: new Uint32Array(idx) };
+  return { positions: new Float32Array(pos), indices: new Uint32Array(idx), colors: colorAt ? new Float32Array(col) : undefined };
 }
 
 function applyContrast(v, c) {
@@ -620,7 +628,7 @@ function hexagonBox(hull) {
  * axes plus how far the visible surface reaches along each give the box's true size.
  * Returns null when the faces don't fit a box (then the relief is used instead).
  */
-function reconstructCuboid(planes, evalP, inside, cols, rows, width, outline = null) {
+function reconstructCuboid(planes, evalP, inside, cols, rows, width, outline = null, sample = null) {
   if (!planes || planes.length < 2) return null;
   // which face each cell shows (lower envelope = the visible plane), and how many cells
   const count = new Array(planes.length).fill(0);
@@ -664,7 +672,8 @@ function reconstructCuboid(planes, evalP, inside, cols, rows, width, outline = n
     const P = [i / cols, -j / cols, k * v];
     for (let q = 0; q < 3; q++) proj[q].push(dot(P, axes[q]));
   }
-  let ext = proj.map((a) => { a.sort((x, y) => x - y); return a[Math.floor(a.length * 0.995)] - a[Math.floor(a.length * 0.005)]; });
+  const lo = [0, 0, 0], hi = [0, 0, 0];
+  let ext = proj.map((a, q) => { a.sort((x, y) => x - y); lo[q] = a[Math.floor(a.length * 0.005)]; hi[q] = a[Math.floor(a.length * 0.995)]; return hi[q] - lo[q]; });
   if (ext.some((e) => !(e > 0))) return null;
   let method = 'depth';
   if (faces.length === 3 && outline) {
@@ -698,9 +707,58 @@ function reconstructCuboid(planes, evalP, inside, cols, rows, width, outline = n
   if (Math.abs(axes[hz[1]][0]) > Math.abs(axes[hz[0]][0])) hz.reverse();
   const s = width / Math.max(ext[hz[0]], ext[hz[1]]);
   const X = ext[hz[0]] * s, Y = ext[hz[1]] * s, Z = ext[up] * s;
-  const V = [[0, 0, 0], [X, 0, 0], [X, Y, 0], [0, Y, 0], [0, 0, Z], [X, 0, Z], [X, Y, Z], [0, Y, Z]];
-  const F = [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]];
-  return { positions: new Float32Array(V.flat()), indices: new Uint32Array(F.flat()), cuboid: { size: [X, Y, Z], faces: faces.length, k, method } };
+  const info = { size: [X, Y, Z], faces: faces.length, k, method };
+  if (!sample) {
+    const V = [[0, 0, 0], [X, 0, 0], [X, Y, 0], [0, Y, 0], [0, 0, Z], [X, 0, Z], [X, Y, Z], [0, Y, Z]];
+    const F = [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]];
+    return { positions: new Float32Array(V.flat()), indices: new Uint32Array(F.flat()), cuboid: info };
+  }
+  // where each output axis points in the photo's 3D frame: X towards image right, Z up,
+  // Y chosen so the frame stays right-handed (otherwise the print would be a mirror image)
+  const q3 = [hz[0], hz[1], up];
+  const sg = [Math.sign(axes[hz[0]][0]) || 1, 1, Math.sign(axes[up][1]) || 1];
+  const A = q3.map((q, a) => axes[q].map((c) => c * sg[a]));
+  if (dot(cross(A[0], A[1]), A[2]) < 0) { sg[1] = -1; A[1] = A[1].map((c) => -c); }
+  const cen = q3.map((q, a) => (sg[a] * (lo[q] + hi[q])) / 2);
+  const E = [X / s, Y / s, Z / s];
+  const avg = [0, 0, 0];
+  { let n = 0; const c = [0, 0, 0]; for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) if (inside[j * cols + i]) { sample(i, j, c); avg[0] += c[0]; avg[1] += c[1]; avg[2] += c[2]; n++; } for (let q = 0; q < 3; q++) avg[q] /= Math.max(1, n); }
+  // photo colour at a point of the box surface (output mm); a hidden side borrows the opposite side
+  const tmp = [0, 0, 0];
+  const colorAt = (o, face) => {
+    const P = [0, 0, 0], loc = [o[0] / s - E[0] / 2, o[1] / s - E[1] / 2, o[2] / s - E[2] / 2];
+    if (face) {
+      const [a, side] = face;
+      const nz = A[a][2] * (side ? 1 : -1);
+      if (nz < 0.05) { if (-nz >= 0.05) loc[a] = -loc[a]; else return avg; }
+    }
+    for (let a = 0; a < 3; a++) for (let c = 0; c < 3; c++) P[c] += (cen[a] + loc[a]) * A[a][c];
+    return sample(P[0] * cols, -P[1] * cols, tmp).slice();
+  };
+  // surface lattice: shared vertices along the edges keep it watertight
+  const L = Math.max(X, Y, Z), nDiv = [X, Y, Z].map((d) => Math.max(1, Math.round((d / L) * 64)));
+  const size = [X, Y, Z];
+  const pos = [], col = [], idx = [], ids = new Map();
+  const vert = (g, face) => {
+    const key = g[0] + ',' + g[1] + ',' + g[2];
+    let id = ids.get(key);
+    if (id === undefined) {
+      id = pos.length / 3; ids.set(key, id);
+      const o = g.map((v, a) => (v / nDiv[a]) * size[a]);
+      pos.push(o[0], o[1], o[2]);
+      col.push(...colorAt(o, face));
+    }
+    return id;
+  };
+  for (let a = 0; a < 3; a++) for (const side of [0, 1]) {
+    const u = (a + 1) % 3, v = (a + 2) % 3;
+    for (let p = 0; p < nDiv[u]; p++) for (let q = 0; q < nDiv[v]; q++) {
+      const g = (pu, qv) => { const r = [0, 0, 0]; r[a] = side ? nDiv[a] : 0; r[u] = pu; r[v] = qv; return vert(r, [a, side]); };
+      const p00 = g(p, q), p10 = g(p + 1, q), p11 = g(p + 1, q + 1), p01 = g(p, q + 1);
+      if (side) idx.push(p00, p10, p11, p00, p11, p01); else idx.push(p00, p11, p10, p00, p01, p11);
+    }
+  }
+  return { positions: new Float32Array(pos), indices: new Uint32Array(idx), colors: new Float32Array(col), cuboid: info };
 }
 
 /**
@@ -708,12 +766,16 @@ function reconstructCuboid(planes, evalP, inside, cols, rows, width, outline = n
  * @param {{imageData: ImageData, depth: object|null, mask: object|null}} src
  * @param {object} p params
  */
-const unbleedCache = new WeakMap();
+const unbleedCache = new WeakMap(), colorCache = new WeakMap();
 
 export function generateMesh(styleId, src, p) {
   const ctx = {};
   const out = generateMeshInner(styleId, src, p, ctx);
   out.mask = ctx.mask; // the cut-out actually used (after the depth-based fixes)
+  if (!out.colors && ctx.colorMap) {
+    const { rgb, cols, rows, cell } = ctx.colorMap;
+    out.colors = colorHeightfield(out.positions, gridSampler(rgb, cols, rows), rows, cell);
+  }
   return out;
 }
 
@@ -748,10 +810,25 @@ function generateMeshInner(styleId, src, p, ctx) {
   }
 
   ctx.mask = mask;
+  // photo colours (cached per cut-out: slider changes don't redo them)
+  const rgbFor = (useMask) => {
+    const m = useMask ? mask : imageData, key = `${useMask ? 1 : 0}${p.evenLight ? 1 : 0}`;
+    let e = colorCache.get(m);
+    if (!e || e.depth !== depth) { e = { depth }; colorCache.set(m, e); }
+    if (!e[key]) {
+      let rgb = photoColors(imageData, useMask ? mask : null);
+      if (p.evenLight && depth && useMask) rgb = evenLighting(rgb, depth, mask);
+      e[key] = rgb;
+    }
+    return e[key];
+  };
+  const withRgb = (fields) => { const c = rgbFor(true); return { ...fields, r: c[0], g: c[1], b: c[2] }; };
+  const setColors = (cropped, cols, rows, cell) => { ctx.colorMap = { rgb: [cropped.fields.r, cropped.fields.g, cropped.fields.b], cols, rows, cell }; };
   switch (styleId) {
     case 'relief': {
       const { cols, rows } = gridSize(W, H, p.resolution);
       const cell = p.width / (cols - 1);
+      ctx.colorMap = { rgb: rgbFor(false), cols, rows, cell };
       let d = depth || luminance(imageData);
       d = blur(d, p.smoothing * (W / cols), 2);
       const fm = p.subjectOnly ? mask : null;
@@ -785,10 +862,11 @@ function generateMeshInner(styleId, src, p, ctx) {
         if (ah > 0 && a / ah < 0.93) convex = false;
         else if (p.straight) m0 = hull;
       }
-      const cropped = cropToMask({ depth, lum: luminance(imageData) }, m0);
+      const cropped = cropToMask(withRgb({ depth, lum: luminance(imageData) }), m0);
       const cm = cropped.mask;
       const { cols, rows } = gridSize(cm.width, cm.height, p.resolution);
       const cell = p.width / (cols - 1);
+      setColors(cropped, cols, rows, cell);
       const gm = resample(blur(cm, Math.max(0.5, (cm.width / cols) * 0.5), 1), cols, rows);
       const inside = new Uint8Array(cols * rows);
       for (let k = 0; k < inside.length; k++) inside[k] = gm.data[k] >= 0.5 ? 1 : 0;
@@ -797,7 +875,7 @@ function generateMeshInner(styleId, src, p, ctx) {
       const fit = boxHeights(cols, rows, inside, dClean, p.faces, convex);
       if (fit && convex && p.solid3d) {
         // a box seen with 2–3 sides showing: rebuild the whole cuboid, not just the visible relief
-        const cuboid = reconstructCuboid(fit.planes, fit.evalP, inside, cols, rows, p.width, maskHull(mask));
+        const cuboid = reconstructCuboid(fit.planes, fit.evalP, inside, cols, rows, p.width, maskHull(mask), gridSampler([cropped.fields.r, cropped.fields.g, cropped.fields.b], cols, rows));
         if (cuboid) return cuboid;
       }
       const hn = fit ? fit.h : equalizeDepth(dRaw, gm, 0).data;
@@ -817,10 +895,11 @@ function generateMeshInner(styleId, src, p, ctx) {
     }
 
     case 'object': {
-      const cropped = cropToMask({ depth, lum: luminance(imageData) }, mask);
+      const cropped = cropToMask(withRgb({ depth, lum: luminance(imageData) }), mask);
       const cm = cropped.mask;
       const { cols, rows } = gridSize(cm.width, cm.height, p.resolution);
       const cell = p.width / (cols - 1);
+      setColors(cropped, cols, rows, cell);
       const gm = resample(blur(cm, Math.max(0.5, (cm.width / cols) * 0.5), 1), cols, rows);
       const ins = new Uint8Array(cols * rows);
       for (let k = 0; k < ins.length; k++) ins[k] = gm.data[k] >= 0.5 ? 1 : 0;
@@ -891,11 +970,12 @@ function generateMeshInner(styleId, src, p, ctx) {
 
     case 'figurine':
     case 'lowpoly': {
-      const cropped = cropToMask({ depth, lum: luminance(imageData) }, mask);
+      const cropped = cropToMask(withRgb({ depth, lum: luminance(imageData) }), mask);
       const cm = cropped.mask;
       const cw = cm.width, ch = cm.height;
       const { cols, rows } = gridSize(cw, ch, p.resolution);
       const cell = p.width / (cols - 1);
+      setColors(cropped, cols, rows, cell);
       const smooth = styleId === 'lowpoly' ? 0 : p.smoothing * (cw / cols);
       let d = cropped.fields.depth || cropped.fields.lum;
       d = blur(d, smooth, 2);
@@ -933,10 +1013,11 @@ function generateMeshInner(styleId, src, p, ctx) {
     }
 
     case 'silhouette': {
-      const cropped = cropToMask({ depth, lum: luminance(imageData) }, mask);
+      const cropped = cropToMask(withRgb({ depth, lum: luminance(imageData) }), mask);
       const cm = cropped.mask;
       const { cols, rows } = gridSize(cm.width, cm.height, p.resolution);
       const cell = p.width / (cols - 1);
+      setColors(cropped, cols, rows, cell);
       const gm = resample(blur(cm, Math.max(0.5, (cm.width / cols) * 0.5), 1), cols, rows);
       let src2 = p.useLuminance || !cropped.fields.depth
         ? (() => { const l = cropped.fields.lum; const o = makeField(l.width, l.height); for (let i = 0; i < o.data.length; i++) o.data[i] = 1 - l.data[i]; return o; })()
@@ -955,7 +1036,7 @@ function generateMeshInner(styleId, src, p, ctx) {
     }
 
     case 'voxel': {
-      const cropped = cropToMask({ depth, lum: luminance(imageData) }, mask);
+      const cropped = cropToMask(withRgb({ depth, lum: luminance(imageData) }), mask);
       const cm = cropped.mask;
       const cols = Math.max(4, Math.round(p.width / p.block));
       const rows = Math.max(4, Math.round((cols * cm.height) / cm.width));
@@ -969,7 +1050,8 @@ function generateMeshInner(styleId, src, p, ctx) {
         const q = Math.round(gd.data[k] * steps) / steps;
         heights[k] = p.base + q * Math.max(0, p.height - p.base);
       }
-      return buildVoxels({ cols, rows, block: p.block, heights });
+      const smp = gridSampler([cropped.fields.r, cropped.fields.g, cropped.fields.b], cols, rows);
+      return buildVoxels({ cols, rows, block: p.block, heights, colorAt: (i, j) => smp(i, j) });
     }
     default:
       throw new Error('Unknown style ' + styleId);

@@ -8,6 +8,7 @@ const N = 512;
 for (const nm of (process.argv[2] ? process.argv[2].split(',') : Object.keys(SCENES))) {
   const r = render(SCENES[nm], N, 1.15, true);
   writeFileSync(dir + nm + '.rgba', r.photo);
+  writeFileSync(dir + nm + '.alb', r.alb);
   writeFileSync(dir + nm + '.gt', Buffer.from(new Float32Array([...r.h].map((v, i) => (r.mask[i] ? v : -1e9))).buffer));
   execFileSync('python3', ['-c', `from PIL import Image;Image.frombytes('RGBA',(${N},${N}),open('${dir}${nm}.rgba','rb').read()).convert('RGB').save('${dir}${nm}.png')`]);
   console.log(nm);

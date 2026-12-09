@@ -40,12 +40,12 @@ const S = (obj, yaw, pitch, floor, color, style, extra = {}) => ({ obj, yaw, pit
 // cardboard with a packing-tape cross on top and down the front faces
 const tape = (x, y, z) => (Math.abs(x) < 0.09 || Math.abs(z) < 0.09) && y > 0.2 ? 1 : (Math.abs(x) < 0.09 && Math.abs(z) > 0.3) || (Math.abs(z) < 0.09 && Math.abs(x) > 0.4) ? 1 : 0;
 export const SCENES = {
-  sphere: S(sphere(0.8), 0, -0.3, -0.8, [200, 60, 50], ['object', 'figurine']),
+  sphere: S(sphere(0.8), 0, -0.3, -0.8, [200, 60, 50], ['object', 'figurine'], { albedo: (x, y, z, c) => (y > 0.15 ? c : [240, 200, 60]) }),
   box: S(box(0.55, 0.45, 0.45), 0.6, -0.45, -0.45, [196, 150, 96], ['object', 'box'],
     { albedo: (x, y, z, c) => (tape(x, y, z) ? [222, 190, 140] : c) }),
   carton: S(box(0.5, 0.5, 0.45), -0.55, -0.5, -0.5, [205, 160, 110], ['object', 'box'],
     { albedo: (x, y, z, c) => (tape(x, y, z) ? [230, 200, 150] : c) }),
-  can: S(cyl(0.45, 0.7), 0, -0.35, -0.7, [60, 120, 200], ['object']),
+  can: S(cyl(0.45, 0.7), 0, -0.35, -0.7, [60, 120, 200], ['object'], { albedo: (x, y, z, c) => (Math.abs(y) < 0.25 ? [235, 235, 235] : c) }),
   cone: S(cone(0.6, 0.7), 0, -0.25, -0.7, [230, 180, 40], ['object']),
   donut: S(move(torus(0.55, 0.22), 0, 0, 0), 0, -1.1, -0.22, [210, 140, 90], ['object', 'figurine']),
   figure: S(SU(0.12,
@@ -54,23 +54,24 @@ export const SCENES = {
     capsule(-0.25, 0.25, 0, -0.55, -0.1, 0.1, 0.09),
     capsule(0.25, 0.25, 0, 0.55, -0.1, 0.1, 0.09),
     capsule(-0.14, -0.35, 0, -0.18, -0.85, 0.05, 0.11),
-    capsule(0.14, -0.35, 0, 0.18, -0.85, 0.05, 0.11)), 0.3, -0.15, -0.96, [120, 170, 90], ['object', 'figurine']),
-  mushroom: S(U(cyl(0.16, 0.45), move(sub(sphere(0.62), move(box(1, 1, 1), 0, -1, 0)), 0, 0.3, 0)), 0, -0.4, -0.45, [190, 60, 60], ['object']),
+    capsule(0.14, -0.35, 0, 0.18, -0.85, 0.05, 0.11)), 0.3, -0.15, -0.96, [120, 170, 90], ['object', 'figurine'], { albedo: (x, y, z, c) => (y > 0.42 ? [235, 190, 150] : y < -0.3 ? [60, 70, 140] : c) }),
+  mushroom: S(U(cyl(0.16, 0.45), move(sub(sphere(0.62), move(box(1, 1, 1), 0, -1, 0)), 0, 0.3, 0)), 0, -0.4, -0.45, [190, 60, 60], ['object'], { albedo: (x, y, z, c) => (y < 0.32 ? [235, 225, 200] : c) }),
   car: S(U(move(box(0.8, 0.18, 0.38, 0.08), 0, -0.1, 0), move(box(0.42, 0.16, 0.34, 0.1), -0.08, 0.2, 0),
-    ...[[-0.5, 0.4], [0.5, 0.4], [-0.5, -0.4], [0.5, -0.4]].map(([x, z]) => move(rotX(cyl(0.17, 0.06), Math.PI / 2), x, -0.3, z))), 0.5, -0.35, -0.47, [70, 70, 180], ['object', 'box']),
+    ...[[-0.5, 0.4], [0.5, 0.4], [-0.5, -0.4], [0.5, -0.4]].map(([x, z]) => move(rotX(cyl(0.17, 0.06), Math.PI / 2), x, -0.3, z))), 0.5, -0.35, -0.47, [70, 70, 180], ['object', 'box'], { albedo: (x, y, z, c) => (y < -0.2 && Math.abs(z) > 0.36 ? [40, 40, 40] : c) }),
   house: S(U(box(0.5, 0.35, 0.4), move((x, y, z) => Math.max(Math.abs(z) - 0.45, (Math.abs(x) * 0.8 + y) - 0.45, -y), 0, 0.35, 0)), 0.55, -0.4, -0.35, [200, 200, 190], ['object', 'box']),
   // same carton through a normal camera lens (perspective), like a phone photo
   cartonP: S(box(0.5, 0.5, 0.45), -0.55, -0.5, -0.5, [205, 160, 110], ['object', 'box'],
     { persp: 3.2, albedo: (x, y, z, c) => (tape(x, y, z) ? [230, 200, 150] : c) }),
-  mug: S(U(sub(cyl(0.42, 0.5), move(cyl(0.36, 0.5), 0, 0.08, 0)), move(rotX(torus(0.22, 0.06), Math.PI / 2), 0.45, 0, 0)), -0.4, -0.45, -0.5, [235, 235, 230], ['object']),
+  mug: S(U(sub(cyl(0.42, 0.5), move(cyl(0.36, 0.5), 0, 0.08, 0)), move(rotX(torus(0.22, 0.06), Math.PI / 2), 0.45, 0, 0)), -0.4, -0.45, -0.5, [235, 235, 230], ['object'], { albedo: (x, y, z, c) => (Math.abs(y) < 0.12 && x < 0.43 ? [50, 90, 200] : c) }),
 };
 
 /** Ray-march the scene. Returns photo (RGBA), true height h (closer = higher, scene units), mask, normals. */
 export function render(scene, N = 320, extent = 1.15, asPhoto = false) {
   if (asPhoto) return renderPhoto(scene, N, extent);
-  const { sdf, color } = scene;
+  const { sdf, color, albedo, obj, yaw, pitch } = scene;
   const h = new Float32Array(N * N).fill(NaN), mask = new Float32Array(N * N);
-  const photo = new Uint8ClampedArray(N * N * 4);
+  const photo = new Uint8ClampedArray(N * N * 4), alb = new Uint8ClampedArray(N * N * 3);
+  let probe = null; const toObj = view((x, y, z) => { probe = [x, y, z]; return 0; }, yaw, pitch);
   const L = (() => { const v = [-0.45, 0.6, 0.66]; const n = Math.hypot(...v); return v.map((c) => c / n); })();
   for (let py = 0; py < N; py++) for (let px = 0; px < N; px++) {
     const x = ((px + 0.5) / N * 2 - 1) * extent, y = -((py + 0.5) / N * 2 - 1) * extent;
@@ -84,11 +85,14 @@ export function render(scene, N = 320, extent = 1.15, asPhoto = false) {
       const nl = Math.hypot(nx, ny, nz) || 1;
       const lam = Math.max(0, (nx * L[0] + ny * L[1] + nz * L[2]) / nl);
       const sh = 0.3 + 0.7 * lam;
-      [r, g, b] = color.map((c) => c * sh);
+      toObj(x, y, z);
+      const base = albedo ? albedo(probe[0], probe[1], probe[2], color) : color;
+      alb.set(base, i * 3);
+      [r, g, b] = base.map((c) => c * sh);
     }
     photo.set([r, g, b, 255], i * 4);
   }
-  return { N, h, mask, photo };
+  return { N, h, mask, photo, alb };
 }
 
 /**
@@ -163,7 +167,7 @@ export function renderPhoto(scene, N = 320, extent = 1.15) {
     return -sp * d[1] + cp * z1 + 0 * x1;
   };
   const Lo = (() => { const v = [-0.5, 0.9, 0.55]; const n = Math.hypot(...v); return v.map((c) => c / n); })(); // light, object space
-  const h = new Float32Array(N * N).fill(NaN), mask = new Float32Array(N * N), photoPx = new Uint8ClampedArray(N * N * 4);
+  const h = new Float32Array(N * N).fill(NaN), mask = new Float32Array(N * N), photoPx = new Uint8ClampedArray(N * N * 4), alb = new Uint8ClampedArray(N * N * 3);
   const march = (o, d, maxT, f) => { let t = 0; for (let s = 0; s < 220 && t < maxT; s++) { const v = f(o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t); if (v < 1e-4) return t; t += Math.max(v, 1e-4); } return -1; };
   const dir = toObj(0, 0, -1);
   let rnd = 7; const noise = () => ((rnd = (rnd * 16807) % 2147483647) / 2147483647 - 0.5);
@@ -191,6 +195,7 @@ export function renderPhoto(scene, N = 320, extent = 1.15) {
       if (dObj <= Math.min(dFl, dW) + 1e-3) {
         h[i] = persp ? persp - t * (-toCam(rd)) : 3 - t; mask[i] = 1; // height = closeness to the camera
         base = albedo ? albedo(p[0], p[1], p[2], color) : color;
+        alb.set(base, i * 3);
       } else if (dFl < dW) base = [196, 176, 150]; // wooden table
       else base = [228, 226, 220]; // wall
       const sh = 0.35 + 0.65 * lam;
@@ -198,5 +203,5 @@ export function renderPhoto(scene, N = 320, extent = 1.15) {
     }
     photoPx.set([rgb[0], rgb[1], rgb[2], 255], i * 4);
   }
-  return { N, h, mask, photo: photoPx };
+  return { N, h, mask, photo: photoPx, alb };
 }

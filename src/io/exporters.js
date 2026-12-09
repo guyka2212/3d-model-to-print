@@ -1,12 +1,15 @@
 // Writers for STL / OBJ / 3MF and slicer-specific project files.
 import { zipSync, strToU8 } from 'fflate';
 import { settingsTable } from '../settings/recommend.js';
+import { hex, colorName } from '../mesh/color.js';
 
 // ---------------------------------------------------------------- mesh utils
 
 /** Weld identical vertices → indexed watertight mesh. Returns {vertices, triangles}. */
 export function weld(geometry, tolerance = 1e-4) {
   const pos = geometry.getAttribute('position');
+  const pcol = geometry.getAttribute('pcolor');
+  const cols = pcol ? [] : null;
   const index = geometry.index;
   const map = new Map();
   const verts = [];
@@ -16,7 +19,7 @@ export function weld(geometry, tolerance = 1e-4) {
     const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
     const key = `${Math.round(x * inv)},${Math.round(y * inv)},${Math.round(z * inv)}`;
     let id = map.get(key);
-    if (id === undefined) { id = verts.length / 3; verts.push(x, y, z); map.set(key, id); }
+    if (id === undefined) { id = verts.length / 3; verts.push(x, y, z); map.set(key, id); if (cols) cols.push(pcol.getX(i), pcol.getY(i), pcol.getZ(i)); }
     remap[i] = id;
   }
   const triCount = index ? index.count / 3 : pos.count / 3;
@@ -28,7 +31,7 @@ export function weld(geometry, tolerance = 1e-4) {
     if (a === b || b === c || a === c) continue; // degenerate
     tris.push(a, b, c);
   }
-  return { vertices: new Float32Array(verts), triangles: new Uint32Array(tris) };
+  return { vertices: new Float32Array(verts), triangles: new Uint32Array(tris), colors: cols ? new Float32Array(cols) : null };
 }
 
 const fmt = (v) => {
@@ -65,21 +68,34 @@ export function toSTL(mesh, name = 'model') {
 export function toOBJ(mesh, name = 'model') {
   const { vertices: v, triangles: t } = mesh;
   const out = [`# PrintForge export (millimetres, Z up)`, `o ${name}`];
-  for (let i = 0; i < v.length; i += 3) out.push(`v ${fmt(v[i])} ${fmt(v[i + 1])} ${fmt(v[i + 2])}`);
+  const c = mesh.colors;
+  if (c) out.splice(1, 0, '# vertex colours: v x y z r g b (Bambu Studio, OrcaSlicer and PrusaSlicer read them)');
+  for (let i = 0; i < v.length; i += 3) out.push(`v ${fmt(v[i])} ${fmt(v[i + 1])} ${fmt(v[i + 2])}` + (c ? ` ${c[i].toFixed(3)} ${c[i + 1].toFixed(3)} ${c[i + 2].toFixed(3)}` : ''));
   for (let i = 0; i < t.length; i += 3) out.push(`f ${t[i] + 1} ${t[i + 1] + 1} ${t[i + 2] + 1}`);
   return strToU8(out.join('\n') + '\n');
 }
 
 // ---------------------------------------------------------------- 3MF core
 
+/**
+ * Multi-colour painting as PrusaSlicer / Bambu Studio / OrcaSlicer store it: per triangle,
+ * the filament number in their TriangleSelector code ("4" = filament 1, "8" = 2, "0C" = 3, "1C" = 4…).
+ */
+export function paintCode(filament) {
+  return filament < 3 ? (filament << 2).toString(16).toUpperCase() : (filament - 3).toString(16).toUpperCase() + 'C';
+}
+const paintAttr = (paint, name) => paint && paint.palette.length > 1
+  ? (t) => (paint.triColor[t] > 0 ? ` ${name}="${paintCode(paint.triColor[t] + 1)}"` : '')
+  : null;
+
 const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
-function meshXML(mesh) {
+function meshXML(mesh, triAttr = null) {
   const { vertices: v, triangles: t } = mesh;
   const parts = ['<mesh><vertices>'];
   for (let i = 0; i < v.length; i += 3) parts.push(`<vertex x="${fmt(v[i])}" y="${fmt(v[i + 1])}" z="${fmt(v[i + 2])}"/>`);
   parts.push('</vertices><triangles>');
-  for (let i = 0; i < t.length; i += 3) parts.push(`<triangle v1="${t[i]}" v2="${t[i + 1]}" v3="${t[i + 2]}"/>`);
+  for (let i = 0; i < t.length; i += 3) parts.push(`<triangle v1="${t[i]}" v2="${t[i + 1]}" v3="${t[i + 2]}"${triAttr ? triAttr(i / 3) : ''}/>`);
   parts.push('</triangles></mesh>');
   return parts.join('');
 }
@@ -110,18 +126,20 @@ function centred(mesh) {
   const cx = (min[0] + max[0]) / 2, cy = (min[1] + max[1]) / 2, cz = min[2];
   const v = new Float32Array(mesh.vertices.length);
   for (let i = 0; i < v.length; i += 3) { v[i] = mesh.vertices[i] - cx; v[i + 1] = mesh.vertices[i + 1] - cy; v[i + 2] = mesh.vertices[i + 2] - cz; }
-  return { vertices: v, triangles: mesh.triangles };
+  return { vertices: v, triangles: mesh.triangles, colors: mesh.colors };
 }
 
 /** Plain, universal 3MF (any slicer). */
-export function to3MF(mesh, name = 'model', bedCenter = [0, 0]) {
+export function to3MF(mesh, name = 'model', bedCenter = [0, 0], paint = null) {
   const m = centred(mesh);
+  const multi = paint && paint.palette.length > 1;
+  const mats = multi ? `<basematerials id="2">${paint.palette.map((c, i) => `<base name="Colour ${i + 1}" displaycolor="${hex(c)}"/>`).join('')}</basematerials>` : '';
   const model = `<?xml version="1.0" encoding="UTF-8"?>
 <model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
  <metadata name="Application">PrintForge</metadata>
  <metadata name="Title">${esc(name)}</metadata>
  <resources>
-  <object id="1" type="model" name="${esc(name)}">${meshXML(m)}</object>
+  ${mats}<object id="1" type="model" name="${esc(name)}"${multi ? ' pid="2" pindex="0"' : ''}>${meshXML(m, multi ? (t) => ` pid="2" p1="${paint.triColor[t]}"` : null)}</object>
  </resources>
  <build><item objectid="1" transform="1 0 0 0 1 0 0 0 1 ${bedCenter[0]} ${bedCenter[1]} 0"/></build>
 </model>`;
@@ -161,7 +179,7 @@ function prusaObjectSettings(s) {
   return o;
 }
 
-export function toPrusa3MF(mesh, name, s, printer) {
+export function toPrusa3MF(mesh, name, s, printer, paint = null) {
   const m = centred(mesh);
   const [bx, by] = printer.bed;
   const tx = bx / 2, ty = by / 2;
@@ -171,7 +189,7 @@ export function toPrusa3MF(mesh, name, s, printer) {
  <metadata name="Title">${esc(name)}</metadata>
  <metadata name="Application">PrintForge</metadata>
  <resources>
-  <object id="1" type="model">${meshXML(m)}</object>
+  <object id="1" type="model">${meshXML(m, paintAttr(paint, 'slic3rpe:mmu_segmentation'))}</object>
  </resources>
  <build>
   <item objectid="1" transform="1 0 0 0 1 0 0 0 1 ${tx} ${ty} 0" printable="1"/>
@@ -183,6 +201,7 @@ export function toPrusa3MF(mesh, name, s, printer) {
 <config>
  <object id="1" instances_count="1">
   <metadata type="object" key="name" value="${esc(name)}"/>
+  <metadata type="object" key="extruder" value="1"/>
 ${Object.entries(objSettings).map(([k, v]) => `  <metadata type="object" key="${k}" value="${esc(v)}"/>`).join('\n')}
   <volume firstid="0" lastid="${lastTri}">
    <metadata type="volume" key="name" value="${esc(name)}"/>
@@ -229,7 +248,7 @@ function bblObjectSettings(s) {
 
 const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : '00000000-0000-4000-8000-' + Math.random().toString(16).slice(2, 14).padEnd(12, '0'));
 
-export function toBambu3MF(mesh, name, s, printer, slicer) {
+export function toBambu3MF(mesh, name, s, printer, slicer, paint = null) {
   const m = centred(mesh);
   const [bx, by] = printer.bed;
   const tx = bx / 2, ty = by / 2;
@@ -242,7 +261,7 @@ export function toBambu3MF(mesh, name, s, printer, slicer) {
 <model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:BambuStudio="http://schemas.bambulab.com/package/2021" xmlns:p="${P}" requiredextensions="p">
  <metadata name="BambuStudio:3mfVersion">1</metadata>
  <resources>
-  <object id="1" p:UUID="${partUuid}" type="model">${meshXML(m)}</object>
+  <object id="1" p:UUID="${partUuid}" type="model">${meshXML(m, paintAttr(paint, 'paint_color'))}</object>
  </resources>
  <build/>
 </model>`;
@@ -376,7 +395,7 @@ ${extra}
 
 // ---------------------------------------------------------------- settings sheet
 
-export function settingsSheet({ s, printer, material, slicer, name, analysis, stylesName }) {
+export function settingsSheet({ s, printer, material, slicer, name, analysis, stylesName, paint = null }) {
   const rows = settingsTable(s);
   const pad = Math.max(...rows.map((r) => r[0].length)) + 2;
   const lines = [
@@ -397,6 +416,9 @@ export function settingsSheet({ s, printer, material, slicer, name, analysis, st
   if (s.warnings.length) lines.push('Warnings', '-'.repeat(60), ...s.warnings.map((w) => '! ' + w), '');
   if (s.notes.length) lines.push('Why these settings', '-'.repeat(60), ...s.notes.map((w) => '• ' + w), '');
   lines.push('How to open', '-'.repeat(60), slicer.howTo, '');
+  if (paint && paint.palette.length > 1) {
+    lines.push(`Colours (${paint.palette.length} filaments)`, '-'.repeat(60), ...colorSteps(paint, slicer), '');
+  }
   lines.push(`Filament settings to select in ${slicer.name}`, '-'.repeat(60),
     `Choose a ${material.name} filament profile, then check: nozzle ${s.nozzleTemp}°C (first layer ${s.nozzleTempFirst}°C), bed ${s.bedTemp}°C (first layer ${s.bedTempFirst}°C), fan ${s.fanMin}-${s.fanMax}%.`, '');
   if (slicer.format === 'cura') {
@@ -405,6 +427,14 @@ export function settingsSheet({ s, printer, material, slicer, name, analysis, st
     lines.push('');
   }
   return lines.filter((l) => l !== null).join('\n');
+}
+
+/** Filament list + what to do in the slicer for a multi-colour print. */
+export function colorSteps(paint, slicer) {
+  const list = paint.palette.map((c, i) => `Filament ${i + 1}: ${colorName(c)} (${hex(c)})`);
+  if (slicer.format === 'cura') return [...list, 'Cura cannot read painted colours: this file prints in one colour. Use Bambu Studio, OrcaSlicer or PrusaSlicer for multi-colour.'];
+  const app = slicer.format === 'bbl' ? 'the slicer' : 'PrusaSlicer';
+  return [...list, `The model is already painted. In ${app}, make sure the printer profile has ${paint.palette.length} filaments (AMS / MMU / tool changer) and set each filament's colour as listed, then slice.`];
 }
 
 export function fmtTime(min) {
@@ -418,15 +448,15 @@ const safe = (n) => n.replace(/[^a-z0-9_-]+/gi, '_').replace(/^_+|_+$/g, '') || 
  * Builds the download for a given slicer.
  * @returns {{filename: string, data: Uint8Array, mime: string}}
  */
-export function buildSlicerPackage({ mesh, name, s, printer, material, slicer, analysis, stylesName }) {
+export function buildSlicerPackage({ mesh, name, s, printer, material, slicer, analysis, stylesName, paint = null }) {
   const base = safe(name);
-  const sheet = settingsSheet({ s, printer, material, slicer, name, analysis, stylesName });
+  const sheet = settingsSheet({ s, printer, material, slicer, name, analysis, stylesName, paint });
   if (slicer.format === 'bbl') {
-    const tmf = toBambu3MF(mesh, base, s, printer, slicer);
+    const tmf = toBambu3MF(mesh, base, s, printer, slicer, paint);
     return { filename: `${base}_${safe(printer.name)}_${slicer.id}.3mf`, data: tmf, mime: 'model/3mf', sheet };
   }
   if (slicer.format === 'prusa') {
-    const tmf = toPrusa3MF(mesh, base, s, printer);
+    const tmf = toPrusa3MF(mesh, base, s, printer, paint);
     return { filename: `${base}_${safe(printer.name)}_${slicer.id}.3mf`, data: tmf, mime: 'model/3mf', sheet };
   }
   // Cura: zip with STL + .curaprofile + sheet
