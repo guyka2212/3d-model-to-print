@@ -1,7 +1,7 @@
 // Turns an image (+ AI depth + AI mask) into a closed, printable triangle mesh.
 // All units are millimetres. Z is up; the model sits on Z = 0.
 import {
-  resample, luminance, blur, normalize, distanceTransform, makeField, equalizeDepth, textureDetail, convexHullMask, unbleedDepth, refineMaskWithDepth,
+  resample, luminance, blur, normalize, distanceTransform, makeField, equalizeDepth, textureDetail, convexHullMask, unbleedDepth, refineMaskWithDepth, cleanMask,
 } from '../image/process.js';
 import { photoColors, evenLighting, gridSampler, colorHeightfield } from './color.js';
 export { filamentPalette, hex, colorName } from './color.js';
@@ -23,6 +23,8 @@ export const STYLES = [
       { key: 'backScale', label: 'Back thickness (when building the back)', min: 0.2, max: 2.5, step: 0.1, value: 0.7 },
       { key: 'roundBack', label: 'Back shape: copy of the front ↔ rounded', min: 0, max: 1, step: 0.1, value: 1 },
       { key: 'taper', label: 'Round off the edge where front meets back', min: 0, max: 1, step: 0.05, value: 0.3 },
+      { key: 'fillGaps', label: 'Close gaps and bites in the outline', min: 0, max: 1, step: 0.05, value: 0 },
+      { key: 'shell', label: 'Smooth rounded shell (fills openings and deep holes)', min: 0, max: 1, step: 0.05, value: 0 },
     ],
   },
   {
@@ -545,6 +547,27 @@ function boxHeights(cols, rows, inside, d, k, convex) {
 }
 
 /** Remove specks and stair-steps from a hard AI cut-out: small blur, then threshold. */
+/**
+ * Outline of a closed, rounded thing (helmet, ball, fruit): trim thin strands first
+ * (fingers holding it, stray AI bits), then close bites and gaps up to `amount` of its size
+ * (a helmet's face opening seen from the side), so it builds as one rounded body.
+ */
+function closeOutline(mask, amount) {
+  const w = mask.width, h = mask.height, n = w * h;
+  const inv = (f) => { const o = makeField(w, h); for (let i = 0; i < n; i++) o.data[i] = f.data[i] >= 0.5 ? 0 : 1; return o; };
+  const grow = (f, r) => { const d = distanceTransform(inv(f), 0.5, false).data, o = makeField(w, h); for (let i = 0; i < n; i++) o.data[i] = f.data[i] >= 0.5 || d[i] <= r ? 1 : 0; return o; };
+  const shrink = (f, r) => { const d = distanceTransform(f, 0.5, false).data, o = makeField(w, h); for (let i = 0; i < n; i++) o.data[i] = d[i] > r ? 1 : 0; return o; };
+  let area = 0; for (let i = 0; i < n; i++) area += mask.data[i] >= 0.5 ? 1 : 0;
+  const size = Math.sqrt(area);
+  const rOpen = Math.max(1, size * 0.03), rClose = Math.max(1, size * 0.25 * amount);
+  let m = cleanMask(grow(shrink(mask, rOpen), rOpen));
+  m = shrink(grow(m, rClose), rClose);
+  // never lose the main body: keep the original wherever the opening ate into it
+  const keep = cleanMask(grow(shrink(mask, rOpen * 0.5), rOpen * 0.5));
+  for (let i = 0; i < n; i++) if (keep.data[i] >= 0.5) m.data[i] = 1;
+  return cleanMask(m);
+}
+
 function smoothOutline(mask) {
   const r = Math.max(1, Math.round(Math.max(mask.width, mask.height) * +(globalThis.__PF_SMO ?? 0.004)));
   const b = blur(mask, r, 2);
@@ -782,8 +805,11 @@ export function generateMesh(styleId, src, p) {
     out.colors = colorHeightfield(out.positions, gridSampler(rgb, cols, rows), rows, cell);
     if (out.hidden && out.hidden.length) {
       // sides the camera never saw get softened colours: a projected photo would streak there
-      const r = Math.max(2, Math.min(rgb[0].width, rgb[0].height) * 0.03);
-      const soft = colorHeightfield(out.positions, gridSampler(rgb.map((f) => blur(f, r, 2)), cols, rows), rows, cell);
+      // (two blur levels: slightly soft where the surface still half faces the camera, very
+      // soft on the sides and back, where any detail would be stretched into stripes)
+      const sz = Math.min(rgb[0].width, rgb[0].height);
+      const softAt = (frac) => colorHeightfield(out.positions, gridSampler(rgb.map((f) => blur(f, Math.max(2, sz * frac), 2)), cols, rows), rows, cell);
+      const soft = softAt(0.03), verySoft = softAt(0.12);
       // per-vertex facing (normal's z): facing the camera keeps the sharp photo, steep and
       // hidden surfaces fade to the softened colours
       const P = out.positions, I = out.indices, nz = new Float32Array(P.length / 3), nl = new Float32Array(P.length / 3);
@@ -795,8 +821,10 @@ export function generateMesh(styleId, src, p) {
       }
       const isHidden = new Uint8Array(P.length / 3); for (const v of out.hidden) isHidden[v] = 1;
       for (let v = 0; v < nz.length; v++) {
-        const f = isHidden[v] ? 0 : Math.min(1, Math.max(0, (nz[v] / Math.max(1e-9, nl[v]) - 0.25) / 0.45));
-        for (let q = 0; q < 3; q++) out.colors[v * 3 + q] = f * out.colors[v * 3 + q] + (1 - f) * soft[v * 3 + q];
+        const c = nz[v] / Math.max(1e-9, nl[v]);
+        const f = isHidden[v] ? 0 : Math.min(1, Math.max(0, (c - 0.25) / 0.45));
+        const g = isHidden[v] ? 0 : Math.min(1, Math.max(0, (c - 0.2) / 0.3));
+        for (let q = 0; q < 3; q++) out.colors[v * 3 + q] = f * out.colors[v * 3 + q] + (1 - f) * (g * soft[v * 3 + q] + (1 - g) * verySoft[v * 3 + q]);
       }
     }
   }
@@ -808,6 +836,7 @@ function generateMeshInner(styleId, src, p, ctx) {
   const W = imageData.width, H = imageData.height;
   const fullMask = src.mask || makeField(W, H, 1);
   let mask = src.mask ? resample(src.mask, W, H) : fullMask;
+  const aiMask = mask; // the cut-out as the AI made it, before the depth-based fixes
   let depth = src.depth ? resample(src.depth, W, H) : null;
   // undo the background bleed along the outline before anything else uses the depth
   // (when there's no background to measure it, the old outline-band repair is used instead)
@@ -835,13 +864,14 @@ function generateMeshInner(styleId, src, p, ctx) {
 
   ctx.mask = mask;
   // photo colours (cached per cut-out: slider changes don't redo them)
+  let photoMask = mask; // colours come from the real cut-out
   const rgbFor = (useMask) => {
-    const m = useMask ? mask : imageData, key = `${useMask ? 1 : 0}${p.evenLight ? 1 : 0}`;
+    const m = useMask ? photoMask : imageData, key = `${useMask ? 1 : 0}${p.evenLight ? 1 : 0}`;
     let e = colorCache.get(m);
     if (!e || e.depth !== depth) { e = { depth }; colorCache.set(m, e); }
     if (!e[key]) {
-      let rgb = photoColors(imageData, useMask ? mask : null);
-      if (p.evenLight && depth && useMask) rgb = evenLighting(rgb, depth, mask);
+      let rgb = photoColors(imageData, useMask ? photoMask : null);
+      if (p.evenLight && depth && useMask) rgb = evenLighting(rgb, depth, photoMask);
       e[key] = rgb;
     }
     return e[key];
@@ -919,6 +949,16 @@ function generateMeshInner(styleId, src, p, ctx) {
     }
 
     case 'object': {
+      if (p.mirror && (p.fillGaps ?? 0) > 0) {
+        // a closed, rounded thing: openings the depth fix took out as "background" (a helmet's
+        // face opening looks as deep as the wall behind it) belong to the object
+        // (only inside the outline's convex hull: bits the fix rightly dropped further out, like
+        // the hand holding it, stay out)
+        const hull = convexHullMask(mask), u = makeField(W, H);
+        for (let i = 0; i < u.data.length; i++) u.data[i] = mask.data[i] >= 0.5 || (aiMask.data[i] >= 0.5 && hull.data[i] >= 0.5) ? 1 : 0;
+        photoMask = u; // ...and so are their colours
+        mask = closeOutline(u, p.fillGaps); ctx.mask = mask;
+      }
       const cropped = cropToMask(withRgb({ depth, lum: luminance(imageData) }), mask);
       const cm = cropped.mask;
       const { cols, rows } = gridSize(cm.width, cm.height, p.resolution);
@@ -958,8 +998,35 @@ function generateMeshInner(styleId, src, p, ctx) {
       // full object: the back is a blend of the front's mirror image and a rounded "inflated"
       // shape of the outline, √(2φ) with ∇²φ = −1: a part is about as thick as it is wide
       // there (a tube gets a round cross-section), so the hidden side gets a real-world scale
+      const shell = p.mirror ? (p.shell ?? 0) : 0;
       const dome = p.mirror && (p.roundBack ?? 0) > 0 ? inflate(gm.data, cols, rows) : null;
-      const rb = dome ? p.roundBack : 0;
+      const rb = dome ? (p.roundBack ?? 0) : 0;
+      let filled = null;
+      if (shell > 0) {
+        // round things (helmets, balls, fruit): pits and openings the AI sees into (a
+        // helmet's face opening) are filled in like a closed shell. A grey-level closing
+        // (max then min filter, inside the outline only) fills every dip narrower than the
+        // filter; convex surfaces (a ball, a cone) come out of it unchanged.
+        const hs = new Float32Array(top.length);
+        // outside the outline counts as height 0, so nothing near the edge gets raised
+        for (let k = 0; k < hs.length; k++) hs[k] = gm.data[k] >= 0.5 ? Math.max(0, gd.data[k] * depthMm + (tex ? tex.data[k] * p.texture * 0.5 : 0)) : 0;
+        const R = Math.max(2, Math.round(Math.min(cols, rows) * 0.2));
+        const pass = (src, useMax, horiz) => {
+          const o = new Float32Array(src.length);
+          for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) {
+            const k = j * cols + i;
+            let v = src[k];
+            for (let d = -R; d <= R; d++) {
+              const x = horiz ? i + d : i, y = horiz ? j : j + d;
+              const w = x < 0 || y < 0 || x >= cols || y >= rows ? 0 : src[y * cols + x];
+              v = useMax ? Math.max(v, w) : Math.min(v, w);
+            }
+            o[k] = v;
+          }
+          return o;
+        };
+        filled = pass(pass(pass(pass(hs, true, true), true, false), false, true), false, false);
+      }
       let taperMm = 0;
       if (dome && (p.taper ?? 0) > 0) { let mx = 0; for (const v of dome) if (v > mx) mx = v; taperMm = p.taper * mx * cell; }
       for (let k = 0; k < top.length; k++) {
@@ -967,6 +1034,7 @@ function generateMeshInner(styleId, src, p, ctx) {
         inside[k] = 1;
         let h = gd.data[k] * depthMm + (tex ? tex.data[k] * p.texture * 0.5 : 0);
         h = Math.max(0, h);
+        if (filled && filled[k] > h) h += shell * (filled[k] - h);
         top[k] = p.base + h;
         bottom[k] = p.mirror ? -(p.backScale ?? 1) * ((1 - rb) * h + (dome ? rb * dome[k] * cell : 0)) : 0;
         if (dome && taperMm > 0) {

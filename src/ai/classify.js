@@ -46,7 +46,7 @@ const FULL = (backScale) => ({ style: 'object', params: { mirror: true, roundBac
 export const PLANS = {
   box: { style: 'box', params: { solid3d: true }, why: 'rebuilt as a real 3D box' },
   building: { ...FULL(0.7), why: 'built as a full 3D object with a back' },
-  round: { ...FULL(1.6), why: 'built round on all sides (deep rounded back)' },
+  round: { style: 'object', params: { ...FULL(1.6).params, shell: 1, fillGaps: 0.5 }, why: 'built round on all sides (deep rounded back, openings filled in)' },
   cylinder: { ...FULL(0.7), why: 'built as a full 3D object with a rounded back' },
   ring: { ...FULL(0.7), why: 'built as a full 3D ring with a rounded back' },
   person: { ...FULL(0.7), why: 'built as a full 3D figure with a rounded back' },
