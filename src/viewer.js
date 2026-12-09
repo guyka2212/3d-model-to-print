@@ -78,7 +78,7 @@ export class Viewer {
     if (flat) { g = g.index ? g.toNonIndexed() : g.clone(); g.computeVertexNormals(); }
     else if (tris < 600000) {
       // smooth shading across small kinks (stair-stepped walls) but keep real edges sharp
-      g = toCreasedNormals(g.index ? g.toNonIndexed() : g, Math.PI / 4.5);
+      g = toCreasedNormals(g.index ? g.toNonIndexed() : g, Math.PI / 2.4); // box edges (90°) stay sharp
     } else g.computeVertexNormals();
     g.computeBoundingBox();
     this.flat = flat;

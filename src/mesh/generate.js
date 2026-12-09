@@ -191,6 +191,7 @@ export function buildHeightfieldSolid({ cols, rows, cell, top, bottom, inside, e
         if (ii < 0 || jj < 0 || ii >= cols || jj >= rows || !inside[jj * cols + ii]) { boundary = true; break; }
       }
       if (!boundary) continue;
+      if (i === 0 || j === 0 || i === cols - 1 || j === rows - 1) continue; // cut by the photo's edge: stays straight
       const gx = (at(i + 1, j) - at(i - 1, j)) / 2;
       const gy = (at(i, j + 1) - at(i, j - 1)) / 2;
       const g2 = gx * gx + gy * gy;
@@ -372,6 +373,13 @@ function inflate(m, cols, rows) {
     for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++) init[y * cols + x] = 4 * coarse[Math.min(r2 - 1, y >> 1) * c2 + Math.min(c2 - 1, x >> 1)];
     phi = solve(cols, rows, ins, init);
   } else phi = solve(cols, rows, ins, null);
+  // the iterative solve leaves a faint per-cell ripple, and √ amplifies it near the outline
+  // where the balloon is steep (it shows as pleats): smooth φ inside the outline first
+  {
+    const f = { width: cols, height: rows, data: phi }, w = { width: cols, height: rows, data: Float32Array.from(ins) };
+    const bp = blur(f, 1.5, 2).data, bw = blur(w, 1.5, 2).data;
+    for (let i = 0; i < n; i++) if (ins[i] && bw[i] > 1e-3) phi[i] = bp[i] / bw[i];
+  }
   const out = new Float32Array(n);
   for (let i = 0; i < n; i++) out[i] = ins[i] ? Math.sqrt(2 * Math.max(0, phi[i])) : 0;
   return out;
@@ -877,7 +885,7 @@ export function generateMesh(styleId, src, p) {
       const isHidden = new Uint8Array(P.length / 3); for (const v of out.hidden) isHidden[v] = 1;
       for (let v = 0; v < nz.length; v++) {
         const c = nz[v] / Math.max(1e-9, nl[v]);
-        const f = isHidden[v] ? 0 : Math.min(1, Math.max(0, (c - 0.25) / 0.45));
+        const f = isHidden[v] ? 0 : Math.min(1, Math.max(0, (c - 0.45) / 0.35));
         const g = isHidden[v] ? 0 : Math.min(1, Math.max(0, (c - 0.2) / 0.3));
         for (let q = 0; q < 3; q++) out.colors[v * 3 + q] = f * out.colors[v * 3 + q] + (1 - f) * (g * soft[v * 3 + q] + (1 - g) * verySoft[v * 3 + q]);
       }
@@ -1067,7 +1075,8 @@ function generateMeshInner(styleId, src, p, ctx) {
         for (let k = 0; k < hs.length; k++) hs[k] = gm.data[k] >= 0.5 ? Math.max(0, gd.data[k] * depthMm + (tex ? tex.data[k] * p.texture * 0.5 : 0)) : 0;
         filled = concaveEnvelope(hs, gm.data, cols, rows);
       }
-      let frontShape = null;
+      let frontShape = null, domeMax = 0;
+      if (dome) for (const v of dome) if (v > domeMax) domeMax = v;
       if (roundFront > 0 && dome) {
         // round things: the front is a smooth dome over the outline that curves down to meet
         // the back at the edge on every side (no straight walls), and the AI depth only adds
@@ -1093,7 +1102,13 @@ function generateMeshInner(styleId, src, p, ctx) {
         let h = gd.data[k] * depthMm + (tex ? tex.data[k] * p.texture * 0.5 : 0);
         h = Math.max(0, h);
         if (filled && filled[k] > h) h += shell * (filled[k] - h);
-        if (frontShape) h += roundFront * (frontShape[k] - h);
+        if (frontShape) {
+          // fully the smooth dome near the outline (it is steep there, where any bump in the
+          // depth shows as ridges); the AI's own shape keeps its say in the middle
+          const e = Math.min(1, (3 * dome[k]) / Math.max(1e-6, domeMax));
+          const r = roundFront + (1 - roundFront) * (1 - e);
+          h += r * (frontShape[k] - h);
+        }
         top[k] = (frontShape ? p.base * (1 - roundFront) : p.base) + h;
         bottom[k] = p.mirror ? -(p.backScale ?? 1) * ((1 - rb) * h + (dome ? rb * dome[k] * cell : 0)) : 0;
         if (dome && taperMm > 0) {
@@ -1105,6 +1120,40 @@ function generateMeshInner(styleId, src, p, ctx) {
         }
       }
       if (p.mirror) {
+        // close front and back smoothly over the last few cells of the outline (a rounded rim):
+        // a round part's sides are vertical at its widest line, and a straight wall there would
+        // step along the pixel outline and show as pleats
+        const dt = roundFront > 0 ? distanceTransform({ width: cols, height: rows, data: Float32Array.from(inside) }, 0.5).data : null;
+        const band = Math.max(4, Math.round(Math.min(cols, rows) * 0.04));
+        // the line where front and back meet, smoothed so it runs evenly round the object
+        if (dt) { // (round things only: other full objects keep their straight rim, which fits them better)
+        const midF = new Float32Array(top.length), msk1 = Float32Array.from(inside);
+        for (let k = 0; k < top.length; k++) midF[k] = inside[k] ? (top[k] + bottom[k]) / 2 : 0;
+        const mR = Math.max(3, Math.min(cols, rows) * 0.04);
+        const mB = blur({ width: cols, height: rows, data: midF }, mR, 2).data, mW = blur({ width: cols, height: rows, data: msk1 }, mR, 2).data;
+        for (let k = 0; k < top.length; k++) {
+          if (!inside[k] || dt[k] > band + 1) continue;
+          const w = Math.min(1, Math.max(0, (dt[k] - 1) / band)), sq = w * (2 - w); // eases in: no vertical cliff at the rim
+          const mid = Math.min(top[k], Math.max(bottom[k], mW[k] > 1e-3 ? mB[k] / mW[k] : (top[k] + bottom[k]) / 2));
+          const half = Math.max(0.15, ((top[k] - bottom[k]) / 2) * sq); // keep a 0.3 mm rim: a closed, non-degenerate solid
+          top[k] = mid + half; bottom[k] = mid - half;
+        }
+        // near the outline a round surface is steep, so the pixel steps of the outline become
+        // ridges: smooth both surfaces there (masked blur, fading out away from the edge)
+        {
+          const R = 2, B = 12, msk = Float32Array.from(inside);
+          const bw = blur({ width: cols, height: rows, data: msk }, R, 2).data;
+          for (const f of [top, bottom]) {
+            const md = new Float32Array(f.length); for (let k = 0; k < f.length; k++) md[k] = inside[k] ? f[k] : 0;
+            const bd = blur({ width: cols, height: rows, data: md }, R, 2).data;
+            for (let k = 0; k < f.length; k++) {
+              if (!inside[k] || dt[k] > B || bw[k] < 1e-3) continue;
+              const a = Math.min(1, Math.max(0, (B - dt[k]) / (B / 2)));
+              f[k] = f[k] + a * (bd[k] / bw[k] - f[k]);
+            }
+          }
+        }
+        }
         let minZ = 0;
         for (let k = 0; k < bottom.length; k++) if (inside[k] && bottom[k] < minZ) minZ = bottom[k];
         for (let k = 0; k < bottom.length; k++) { top[k] -= minZ; bottom[k] -= minZ; }
