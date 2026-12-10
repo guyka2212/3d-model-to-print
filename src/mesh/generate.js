@@ -631,6 +631,46 @@ function closeOutline(mask, amount) {
   return cleanMask(m);
 }
 
+/**
+ * The cut-out for the full-3D AI (TripoSR): the AI mask with the depth-based fixes (shadows and
+ * floor taken out, bites put back; cached with the other styles) and thin strands trimmed (a hand
+ * holding the object), so only the object itself is reconstructed.
+ * @param {{imageData: ImageData, depth: object|null, mask: object|null}} src
+ */
+export function cutoutFor3D(src) {
+  const { imageData } = src, W = imageData.width, H = imageData.height;
+  if (!src.mask) return makeField(W, H, 1);
+  let mask = resample(src.mask, W, H);
+  if (src.depth) {
+    const key = src.depth, hit = unbleedCache.get(key);
+    if (hit && hit.mask === src.mask && hit.W === W) mask = hit.fixedMask;
+    else {
+      const depth = resample(src.depth, W, H);
+      let ub = unbleedDepth(depth, mask), fixedMask = mask;
+      if (ub.bg) { const rm = refineMaskWithDepth(mask, depth, ub.bg); if (rm !== mask) { fixedMask = rm; ub = unbleedDepth(depth, rm); } }
+      fixedMask = smoothOutline(fixedMask);
+      unbleedCache.set(key, { mask: src.mask, W, ub, fixedMask });
+      mask = fixedMask;
+    }
+  }
+  return trimStrands(mask);
+}
+
+/** an opening (shrink, then grow back) that drops strands thinner than ~4% of the subject, keeping the main body exact */
+function trimStrands(mask) {
+  const w = mask.width, h = mask.height, n = w * h;
+  let area = 0; for (let i = 0; i < n; i++) area += mask.data[i] >= 0.5 ? 1 : 0;
+  const r = Math.max(1, Math.sqrt(area) * 0.02);
+  const dIn = distanceTransform(mask, 0.5, false).data;
+  const core = makeField(w, h); for (let i = 0; i < n; i++) core.data[i] = dIn[i] > r ? 1 : 0;
+  const coreC = cleanMask(core); // the main body only (specks and cut-off bits gone)
+  const inv2 = makeField(w, h); for (let i = 0; i < n; i++) inv2.data[i] = coreC.data[i] >= 0.5 ? 0 : 1;
+  const dOut = distanceTransform(inv2, 0.5, false).data;
+  const out = makeField(w, h);
+  for (let i = 0; i < n; i++) out.data[i] = mask.data[i] >= 0.5 && dOut[i] <= r + 1.5 ? 1 : 0;
+  return cleanMask(out);
+}
+
 function smoothOutline(mask) {
   const r = Math.max(1, Math.round(Math.max(mask.width, mask.height) * +(globalThis.__PF_SMO ?? 0.004)));
   const b = blur(mask, r, 2);

@@ -5,7 +5,8 @@ import { PRINTERS, NOZZLES, getPrinter } from './data/printers.js';
 import { MATERIALS, getMaterial } from './data/materials.js';
 import { SLICERS, getSlicer } from './data/slicers.js';
 import { QUALITIES, PURPOSES, recommend, settingsTable } from './settings/recommend.js';
-import { STYLES, defaultParams, generateMesh, looksLikeBox } from './mesh/generate.js';
+import { STYLES, defaultParams, generateMesh, looksLikeBox, cutoutFor3D } from './mesh/generate.js';
+import { prepareTsrImage } from './mesh/tsr.js';
 import { analyzeGeometry } from './mesh/analyze.js';
 import {
   loadImageFile, canvasToBlob, alphaField, heuristicMask, heuristicDepth, cleanMask, fieldToDataURL,
@@ -14,8 +15,8 @@ import {
 import { MODEL_EXTS, loadModelFile } from './io/importers.js';
 import { weld, toSTL, toOBJ, to3MF, buildSlicerPackage, settingsSheet, download, fmtTime, colorHowTo } from './io/exporters.js';
 import { filamentPalette, hex, colorName } from './mesh/color.js';
-import { estimateDepth, removeBackground, detectDevice, embedImage } from './ai/client.js';
-import { classifyEmbedding, CLASSIFY_MODEL, PLANS, niceCat } from './ai/classify.js';
+import { estimateDepth, removeBackground, detectDevice, embedImage, tsrEncode, tsrBuildMesh } from './ai/client.js';
+import { classifyEmbedding, CLASSIFY_MODEL, PLANS, niceCat, AI3D_CATS, AI3D_WHY } from './ai/classify.js';
 import { PROVIDERS, cloudImageTo3D } from './cloud/providers.js';
 
 // Pseudo-style: full 360° model from an online service (not generated locally).
@@ -24,7 +25,18 @@ const CLOUD_STYLE = {
   desc: 'A complete, all-round 3D model (back and sides too) made by an online AI service (Meshy or Tripo) with your own API key. Your image is uploaded to that service.',
   params: [{ key: 'width', label: 'Width (mm)', min: 10, max: 250, step: 1, value: 60 }],
 };
-const ALL_STYLES = [...STYLES, CLOUD_STYLE];
+// Full 3D from one photo with an AI that builds the whole object, back included (TripoSR, in the
+// browser; the networks run in the AI worker, see src/mesh/tsr.js).
+const AI3D_STYLE = {
+  id: 'ai3d', name: 'AI 3D (full 360°)', icon: '🧠',
+  desc: 'An AI that builds the whole object from the one photo, back and sides included, with the photo painted on the side it shows. Runs in your browser (best with WebGPU); the model is downloaded once (~485 MB).',
+  params: [
+    { key: 'size', label: 'Size: longest side (mm)', min: 10, max: 250, step: 1, value: 80 },
+    { key: 'resolution', label: 'Detail', min: 96, max: 256, step: 32, value: 160 },
+    { key: 'smooth', label: 'Smoothing', min: 0, max: 3, step: 1, value: 2 },
+  ],
+};
+const ALL_STYLES = [AI3D_STYLE, ...STYLES, CLOUD_STYLE];
 const styleById = (id) => ALL_STYLES.find((s) => s.id === id);
 
 const $ = (id) => document.getElementById(id);
@@ -46,13 +58,15 @@ const state = {
 };
 for (const s of STYLES) state.params[s.id] = defaultParams(s.id);
 state.params.cloud = { width: 60 };
+state.params.ai3d = Object.fromEntries(AI3D_STYLE.params.map((q) => [q.key, q.value]));
+state.ai3d = null; // { key, token, cut, prep } for the current photo (the encoder's result stays in the worker)
 state.cloudGeom = null; // geometry returned by the online service for the current image
 
 const prefs = JSON.parse(localStorage.getItem('printforge-prefs') || '{}');
 const savePrefs = () => localStorage.setItem('printforge-prefs', JSON.stringify({
   printer: $('printer').value, nozzle: $('nozzle').value, material: $('material').value,
   quality: $('quality').value, purpose: $('purpose').value, slicer: $('slicer').value,
-  aiQuality: $('aiQuality').value, custom: customValues(), autoStyle: $('autoStyle').checked,
+  aiQuality: $('aiQuality').value, custom: customValues(), autoStyle: $('autoStyle').checked, use3dAI: $('use3dAI').checked,
 }));
 
 const viewer = new Viewer($('viewer'));
@@ -97,6 +111,7 @@ fillSelect($('purpose'), PURPOSES.map((q) => ({ label: q.name, value: q.id })), 
 fillSelect($('slicer'), SLICERS.map((s) => ({ label: s.name, value: s.id })), prefs.slicer || 'bambu');
 if (prefs.aiQuality) $('aiQuality').value = prefs.aiQuality;
 if (prefs.autoStyle === false) $('autoStyle').checked = false;
+if (prefs.use3dAI === false) $('use3dAI').checked = false;
 if (prefs.custom) { $('cbx').value = prefs.custom.x; $('cby').value = prefs.custom.y; $('cbz').value = prefs.custom.z; $('ckin').value = prefs.custom.kin; }
 
 function customValues() {
@@ -239,16 +254,21 @@ async function recognise(blob) {
       box.innerHTML = `🧠 Not sure what this is (maybe ${r.label}), so the style stays as it is.`;
       return;
     }
-    state.style = plan.style;
-    state.params[plan.style] = { ...state.params[plan.style], ...plan.params };
+    const ai3d = AI3D_CATS.has(r.cat) && state.device === 'webgpu' && $('use3dAI').checked;
+    if (ai3d) state.style = 'ai3d';
+    else {
+      state.style = plan.style;
+      state.params[plan.style] = { ...state.params[plan.style], ...plan.params };
+    }
     renderStyles(); renderParams();
-    box.innerHTML = `🧠 Looks like <b>${r.label}</b> (${niceCat(r.cat)}, ${Math.round(r.conf * 100)}% sure): ${plan.why}. Not right? Pick another style below.`;
+    box.innerHTML = `🧠 Looks like <b>${r.label}</b> (${niceCat(r.cat)}, ${Math.round(r.conf * 100)}% sure): ${ai3d ? AI3D_WHY : plan.why}. Not right? Pick another style below.`;
   } catch (e) {
     console.warn('recognition failed', e);
     $('recog').classList.remove('hidden');
     $('recog').textContent = "🧠 Couldn't run object recognition here, so the style stays as it is.";
   }
 }
+$('use3dAI').onchange = () => { savePrefs(); if ($('autoStyle').checked && state.image) recognise(state.image.blob).then(() => { idle(); runGenerate(); }); };
 $('autoStyle').onchange = () => { savePrefs(); if ($('autoStyle').checked && state.image) recognise(state.image.blob).then(() => { idle(); runGenerate(); }); };
 
 async function handleModel(file) {
@@ -325,6 +345,7 @@ let generating = false, pendingGen = false;
 async function runGenerate({ cloudRequest = false } = {}) {
   if (!state.image) return;
   if (state.style === 'cloud') return runCloud(cloudRequest);
+  if (state.style === 'ai3d') return runAI3D();
   if (generating) { pendingGen = true; return; }
   generating = true;
   try {
@@ -360,6 +381,47 @@ async function runGenerate({ cloudRequest = false } = {}) {
   }
 }
 $('generateBtn').onclick = () => runGenerate({ cloudRequest: true });
+
+// ------------------------------------------------------------------ AI 3D (full 360°, in the browser)
+let tokenSeq = 0;
+async function runAI3D() {
+  if (generating) { pendingGen = true; return; }
+  generating = true;
+  const img = state.image;
+  try {
+    const mask = await getMask();
+    const depth = await getDepth(mask); // only to clean the cut-out (shadows, floor)
+    const key = `${$('bgMode').value}|${$('aiQuality').value}`;
+    if (!state.ai3d || state.ai3d.img !== img || state.ai3d.key !== key) {
+      const cut = cutoutFor3D({ imageData: img.imageData, depth, mask });
+      const prep = prepareTsrImage(img.imageData, cut);
+      const token = `t${++tokenSeq}`;
+      await tsrEncode(prep.input, token, (label, p) => busy(label, p));
+      state.ai3d = { img, key, token, cut, prep };
+    }
+    if (state.image !== img) return; // a new photo came in meanwhile
+    $('pvMask').src = fieldToDataURL(state.ai3d.cut);
+    const p = state.params.ai3d;
+    const { prep, token } = state.ai3d;
+    const m = await tsrBuildMesh(token, { resolution: p.resolution, smooth: p.smooth, sizeMm: p.size }, { img: img.imageData, crop: prep.crop, cover: prep.cover }, (label, f) => busy(label, f));
+    if (state.image !== img) return;
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(m.positions, 3));
+    g.setIndex(new THREE.BufferAttribute(m.indices, 1));
+    g.setAttribute('pcolor', new THREE.BufferAttribute(m.colors, 3));
+    state.base = g;
+    placeModel(!state.placed || state._lastStyle !== 'ai3d');
+    state._lastStyle = 'ai3d';
+  } catch (e) {
+    console.error(e);
+    const mem = /memory|alloc|OOM/i.test(String(e?.message || e));
+    toast(mem ? 'Not enough memory for the 3D AI on this device. Try "3D object" instead.' : `The 3D AI failed: ${e.message || e}. Try "3D object" instead.`, true, 10000);
+  } finally {
+    generating = false;
+    idle();
+    if (pendingGen) { pendingGen = false; runGenerate(); }
+  }
+}
 
 // ------------------------------------------------------------------ online 360° generation
 fillSelect($('cloudProvider'), PROVIDERS.map((p) => ({ label: p.name, value: p.id })), localStorage.getItem('printforge-cloud-provider') || 'meshy');
@@ -654,6 +716,7 @@ renderStyles();
 renderParams();
 onPrinterChange();
 detectDevice().then((d) => {
+  state.device = d.device;
   const b = $('deviceBadge');
   b.textContent = d.device === 'webgpu' ? '⚡ AI: WebGPU (GPU)' : 'AI: WASM (CPU)';
   b.classList.add(d.device === 'webgpu' ? 'gpu' : 'ok');

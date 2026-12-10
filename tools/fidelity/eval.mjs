@@ -66,6 +66,28 @@ function shade(hmm, ok, gw, gh, res, color) {
   return img;
 }
 
+// 'ai3d': a full 3D mesh made beforehand by the TripoSR model (PF_TSR=<dir> holding sc_<name>.bin:
+// counts, positions, indices, colours; app frame: Z up, the camera looking along +Y). Placed in this
+// harness's frame (x right, y up, z toward the camera), scaled and moved onto the cut-out's crop box.
+function tsrForEval(name, mask, N, width) {
+  const b = readFileSync(`${process.env.PF_TSR}/sc_${name}.bin`);
+  const [nv, nt] = new Uint32Array(b.buffer, b.byteOffset, 2);
+  const o = b.byteOffset + 8;
+  const P = new Float32Array(b.buffer.slice(o, o + nv * 12)), I = new Uint32Array(b.buffer.slice(o + nv * 12, o + nv * 12 + nt * 12));
+  const C = new Float32Array(b.buffer.slice(o + nv * 12 + nt * 12, o + nv * 24 + nt * 12));
+  let x0 = N, x1 = -1, y0 = N, y1 = -1;
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) if (mask[y * N + x] >= 0.5) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+  const cw = Math.min(N - 1, x1 + 4) - Math.max(0, x0 - 4) + 1, mmPerPx = width / (cw - 1);
+  const Q = new Float32Array(P.length);
+  let mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+  for (let v = 0; v < P.length; v += 3) { Q[v] = P[v]; Q[v + 1] = P[v + 2]; Q[v + 2] = -P[v + 1]; for (let q = 0; q < 3; q++) { mn[q] = Math.min(mn[q], Q[v + q]); mx[q] = Math.max(mx[q], Q[v + q]); } }
+  const s = ((x1 - x0 + 1) * mmPerPx) / (mx[0] - mn[0]);
+  const ox = (x0 - Math.max(0, x0 - 4)) * mmPerPx, oy = (Math.min(N - 1, y1 + 4) - y1) * mmPerPx;
+  for (let v = 0; v < Q.length; v += 3) { Q[v] = (Q[v] - mn[0]) * s + ox; Q[v + 1] = (Q[v + 1] - mn[1]) * s + oy; Q[v + 2] = (Q[v + 2] - mn[2]) * s + 0.01; }
+  // swap winding so the triangles keep facing out after the frame change (a reflection-free rotation keeps it)
+  return { positions: Q, indices: I, colors: C, mask: null };
+}
+
 function evaluate(name, style, pOverride = JSON.parse(process.env.PF_P || "{}")) {
   const sc = SCENES[name];
   let gt, depth, mask;
@@ -88,9 +110,9 @@ function evaluate(name, style, pOverride = JSON.parse(process.env.PF_P || "{}"))
   }
   const N = gt.N;
   const src = { imageData: { width: N, height: N, data: gt.photo }, depth: { width: N, height: N, data: depth }, mask: { width: N, height: N, data: mask } };
-  const p = { ...defaultParams(style), ...pOverride };
+  const p = style === 'ai3d' ? { width: 80 } : { ...defaultParams(style), ...pOverride };
   const t0 = Date.now();
-  const gmesh = generateMesh(style, src, p);
+  const gmesh = style === 'ai3d' ? tsrForEval(name, mask, N, p.width) : generateMesh(style, src, p);
   const positions = new Float32Array(gmesh.indices.length * 3);
   for (let t = 0; t < gmesh.indices.length; t++) positions.set(gmesh.positions.subarray(gmesh.indices[t] * 3, gmesh.indices[t] * 3 + 3), t * 3);
   const ms = Date.now() - t0;

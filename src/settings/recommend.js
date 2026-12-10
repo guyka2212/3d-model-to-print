@@ -47,7 +47,7 @@ export function recommend({ printer, material, nozzle, quality, purpose, style, 
   if (purpose === 'functional') { walls = 3; infill = 25; pattern = 'gyroid'; }
   if (purpose === 'strong') { walls = 5; infill = 40; pattern = 'gyroid'; }
   if (style === 'lithophane') { walls = 10; infill = 100; pattern = 'rectilinear'; notes.push('Lithophane: printed 100% solid so light passes through evenly.'); }
-  if (style === 'figurine' || style === 'lowpoly' || style === 'object' || style === 'box') { walls = Math.max(walls, 3); infill = Math.max(infill, 12); }
+  if (style === 'figurine' || style === 'lowpoly' || style === 'object' || style === 'box' || style === 'ai3d') { walls = Math.max(walls, 3); infill = Math.max(infill, 12); }
   if (style === 'silhouette' || style === 'relief') walls = Math.max(walls, 3);
   const shellMm = purpose === 'strong' ? 1.2 : purpose === 'functional' ? 1.0 : 0.8;
   let topLayers = Math.max(4, Math.ceil(shellMm / layer));

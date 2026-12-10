@@ -46,6 +46,16 @@ export function embedImage(blob, model, onProgress) {
   return call('classify', { blob, model }, onProgress);
 }
 
+/** full 3D (TripoSR): encode the prepared 512×512 photo; the triplane stays in the worker under `token` */
+export function tsrEncode(input, token, onProgress) {
+  return call('tsr-encode', { input, token }, onProgress);
+}
+
+/** @returns {Promise<{positions: Float32Array, indices: Uint32Array, colors: Float32Array, tilt: number}>} */
+export function tsrBuildMesh(token, opts, photo, onProgress) {
+  return call('tsr-mesh', { token, opts, photo }, onProgress);
+}
+
 export function detectDevice() {
   return call('device');
 }

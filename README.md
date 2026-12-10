@@ -8,12 +8,13 @@ Nothing is uploaded to a server. Images, models and AI inference all stay on the
 
 ## Features
 
+- **Full 3D from one photo with in-browser AI ("AI 3D (full 360°)")**: [TripoSR](https://github.com/VAST-AI-Research/TripoSR) (Tripo AI + Stability AI, MIT; the 8-bit browser build [cgb/triposr-onnx-webgpu](https://huggingface.co/cgb/triposr-onnx-webgpu), ~485 MB, downloaded once and kept in the browser's cache) builds the whole object, back and sides included: handles, holes and the far side are really there, not guessed from a depth map. It runs on [ONNX Runtime Web](https://onnxruntime.ai/), on WebGPU (seconds) or WASM (about a minute). The cut-out is cleaned first (shadows and the floor taken out with the depth map, so they aren't built). The surface is extracted from the AI's density field (coarse-to-fine grid, smoothed, closed and watertight), a photo taken from above is stood upright on its flat bottom, the photo itself is painted onto the side the camera saw (the camera is fitted to the outline), and the unseen side gets the AI's colours matched to the photo's. Recognition picks it for 3D things (not boxes, faces, flat artwork or scenes) when the browser has WebGPU; it can be switched off ("Use the full 3D AI…").
 - **Image → 3D with in-browser AI** ([Transformers.js](https://github.com/huggingface/transformers.js) on WebGPU, falling back to WASM):
   - Depth estimation: Depth-Anything V2 (Small or Base)
   - Background removal: RMBG-1.4, falling back to ISNet, then MODNet
   - If the models can't load (offline, blocked), it falls back to a brightness-based depth estimate and a colour-key cut-out, so it always works
 - **Object recognition picks the best build**: a small zero-shot image model (MobileCLIP-S0, ~23 MB, also in the browser) recognises what the photo shows: a box, building, round object (helmet, ball, fruit), bottle or cup, ring shape, person, animal, toy, vehicle, shoe, gadget, tool, furniture, plant, face, flat artwork or a whole scene. It then chooses the style and settings that the fidelity tests found best for that kind of thing. Boxes are rebuilt as real 3D boxes. Faces and scenes become relief plaques, and flat artwork a cut-out sign. Round and organic things become full 3D objects with a back: the hidden side is rounded, about as thick as the part is wide (deeper for ball-like things), and the front curves down to meet it at the outline. Closed, rounded things (helmets, balls, fruit) are built as one solid body with a rounded front that curves down to meet the back on every side (the AI depth adds the surface detail): openings the camera looks into, such as a helmet's face opening, are filled in however wide they are (the front is lifted to its concave envelope; a ball or a cone stays unchanged), gaps and bites in the outline are closed, and thin strands such as a hand holding the object are trimmed. Sides the camera never saw get softly blended colours instead of stretched stripes. It can be switched off ("Recognise what is in the photo…").
-- **8 local styles**: 3D object, Box / building, Relief plaque, 3D figurine (puffy), Low-poly, Lithophane, Cut-out sign, Voxel / blocky. Each style has its own sliders (size, thickness, detail, smoothing and more).
+- **9 local styles**: AI 3D (full 360°), 3D object, Box / building, Relief plaque, 3D figurine (puffy), Low-poly, Lithophane, Cut-out sign, Voxel / blocky. Each style has its own sliders (size, thickness, detail, smoothing and more).
   - **Box / building** finds the flat faces in the AI depth (gradient clustering + plane fitting) and rebuilds them as perfect planes, so edges and ridges come out straight and crisp. In convex mode the outline is straightened too.
   - **Rebuild as a real 3D box** (on by default): when the photo shows 2–3 sides of a box, it works out the box's true depth from how the faces meet at right angles (or from the hexagon outline), and builds a complete cuboid that stands on its bottom face, not a one-sided relief. In "3D object", a box-like photo shows a hint to switch to this style.
   - **Cleaner cut-outs**: the AI depth is used to fix the background mask. Cast shadows that sit at floor/wall depth are removed, and missing bites in front of the background are added back. Large holes such as a donut hole or a mug handle stay open.
@@ -57,6 +58,7 @@ AI model weights (about 50–200 MB) download from the Hugging Face Hub the firs
 
 - `npm run fidelity` renders each object with known geometry, simulates the AI's depth and mask, builds the mesh and reports outline IoU, shape error, rim error, surface-normal error colour error (against the object's true, unlit colours) and a whole-object volume score (front and back depth against the real object's). `--auto` builds each test object the way recognition would.
 - `NODE_USE_ENV_PROXY=1 node tools/classify/make-labels.mjs` rebuilds the recogniser's label embeddings (`src/ai/labels.json`); `node tools/classify/test.mjs photo.jpg …` shows what it recognises in your own photos. Add `--png` to write side-by-side images to `tools/fidelity/out/`.
+- The full-3D AI: `tools/fidelity/tsr-scenes.mjs` builds its models of the real-AI test photos with onnxruntime-node (see the file for the steps), then `PF_REAL=tools/fidelity/real PF_TSR=<folder> node tools/fidelity/eval.mjs --style=ai3d`. Its scores are in the camera's frame, so an object it stood upright (photographed from above) scores lower than it looks.
 - To test with the **real** in-browser AI: `node tools/fidelity/make-photos.mjs`, then `npm run build && npx vite preview --port 4173` and `node tools/fidelity/real-ai.cjs` (downloads the models from Hugging Face), then `PF_REAL=tools/fidelity/real npm run fidelity`.
 
 ## Project layout
@@ -65,7 +67,8 @@ AI model weights (about 50–200 MB) download from the Hugging Face Hub the firs
 src/
   main.js              UI wiring
   viewer.js            Three.js build-plate preview
-  ai/worker.js         Transformers.js models (runs in a Web Worker)
+  ai/worker.js         Transformers.js models + the full-3D AI (runs in a Web Worker)
+  mesh/tsr.js          full-3D AI: photo prep, triplane sampling, surface, levelling, photo colours
   image/process.js     image loading, masks, blur, distance transform, fallbacks
   mesh/generate.js     the 6 styles → closed, watertight meshes
   mesh/analyze.js      volume, overhangs, bed contact
@@ -79,4 +82,5 @@ src/
 
 - RMBG-1.4 is released by BRIA AI for **non-commercial use**. For a commercial site, remove it from `BG_MODELS` in `src/ai/worker.js`. ISNet and MODNet are used instead.
 - Depth-Anything V2 Small is Apache-2.0. The Base model is CC-BY-NC-4.0.
+- TripoSR is MIT (its DINO image encoder Apache-2.0).
 - The settings are good starting points, not a calibration. Run your printer's flow and temperature calibration for best results.

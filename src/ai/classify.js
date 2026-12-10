@@ -63,5 +63,14 @@ export const PLANS = {
   scene: { style: 'relief', params: { subjectOnly: false }, why: 'made as a relief plaque (best for whole scenes)' },
 };
 
+/**
+ * Kinds of things the full-3D AI (TripoSR, the 'ai3d' style) builds better than the depth-based
+ * styles: its model has a real back, holes and handles. Boxes keep the exact box rebuild; faces,
+ * flat artwork and scenes stay plaques and signs. Used when the browser has WebGPU (without it the
+ * 3D AI takes about a minute, so it's offered but not picked automatically).
+ */
+export const AI3D_CATS = new Set(['building', 'round', 'cylinder', 'ring', 'person', 'animal', 'toy', 'vehicle', 'shoe', 'device', 'tool', 'furniture', 'plant']);
+export const AI3D_WHY = 'built by the 3D AI as a whole object, back and sides included';
+
 const NICE = { box: 'a box', building: 'a building', round: 'a round object', cylinder: 'a bottle / cup', ring: 'a ring shape', person: 'a person', animal: 'an animal', toy: 'a toy / figurine', vehicle: 'a vehicle', shoe: 'a shoe', device: 'a gadget', tool: 'a tool', furniture: 'furniture', plant: 'a plant', face: 'a face', flat: 'flat artwork', scene: 'a scene' };
 export const niceCat = (c) => NICE[c] || c;
