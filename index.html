@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PrintForge: image to 3D print, in your browser</title>
+  <meta name="description" content="Turn any picture into a 3D-printable model with AI that runs in your browser, then export a slicer-ready file tuned for your printer." />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🧊</text></svg>" />
+  
+  <script type="module" crossorigin src="./assets/index-LzILu11y.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/index-CKMEwcj1.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="logo">🧊</span> PrintForge <span class="tag">image → 3D → print</span></div>
+    <div class="topbar-right">
+      <span id="deviceBadge" class="badge" title="Where the AI runs">AI: checking…</span>
+      <span class="badge ok" title="Nothing is uploaded: images and models stay on your computer">🔒 100% local</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <aside class="sidebar">
+      <!-- 1. INPUT -->
+      <section class="card">
+        <h2><span class="step">1</span> Upload</h2>
+        <label id="drop" class="drop">
+          <input id="fileInput" type="file" accept="image/*,.png,.jpg,.jpeg,.webp,.bmp,.gif,.avif,.svg,.stl,.obj,.ply,.glb,.gltf,.3mf,.step,.stp,.iges,.igs,.brep" hidden />
+          <div class="drop-icon">⬆️</div>
+          <div><b>Drop a file here</b> or click to browse</div>
+          <div class="muted small">Images: PNG, JPG, WebP, BMP, GIF, AVIF, SVG<br />3D models: STL, STEP/STP, OBJ, 3MF, PLY, GLB/GLTF, IGES, BREP</div>
+        </label>
+        <div id="previews" class="previews hidden">
+          <figure><img id="pvOriginal" alt="" /><figcaption>Image</figcaption></figure>
+          <figure><img id="pvMask" alt="" /><figcaption>Cut-out</figcaption></figure>
+          <figure><img id="pvDepth" alt="" /><figcaption>AI depth</figcaption></figure>
+        </div>
+        <div id="fileInfo" class="muted small"></div>
+        <div id="recog" class="recog hidden"></div>
+      </section>
+
+      <!-- 2. STYLE (images only) -->
+      <section id="styleCard" class="card hidden">
+        <h2><span class="step">2</span> Choose a style</h2>
+        <div id="styles" class="styles"></div>
+        <p id="styleDesc" class="muted small"></p>
+        <label class="check small"><input type="checkbox" id="autoStyle" checked /> 🧠 Recognise what is in the photo and pick the best style for it</label>
+        <label class="check small"><input type="checkbox" id="use3dAI" checked /> Use the full 3D AI for 3D objects (needs a GPU browser)</label>
+        <label class="check small"><input type="checkbox" id="ai3dBest" checked /> Detailed shapes: a bigger 3D AI (one-time 3.5 GB download, needs WebGPU and a good graphics card; otherwise the fast ~485 MB one)</label>
+        <div class="row2" id="aiRow">
+          <label>AI depth model
+            <select id="aiQuality">
+              <option value="fast">Fast (Depth-Anything V2 Small, ~50 MB)</option>
+              <option value="best">Best (Depth-Anything V2 Base, ~190 MB)</option>
+            </select>
+          </label>
+          <label>Background
+            <select id="bgMode">
+              <option value="ai">Remove with AI</option>
+              <option value="simple">Simple colour key</option>
+              <option value="none">Keep everything</option>
+            </select>
+          </label>
+        </div>
+        <div id="params" class="params"></div>
+        <div id="cloudPanel" class="cloud hidden">
+          <div class="consent">☁️ This option <b>uploads your image</b> to the service you pick, using <b>your own API key</b>. Each model uses credits on your account. Everything else on this site stays on your computer.</div>
+          <div class="row2">
+            <label>Service<select id="cloudProvider"></select></label>
+            <label>API key<input id="cloudKey" type="password" autocomplete="off" spellcheck="false" /></label>
+          </div>
+          <label class="check"><input type="checkbox" id="cloudRemember" /> Remember the key on this device</label>
+          <p class="muted small">Get a key at <a id="cloudSite" target="_blank" rel="noopener"></a>. Generation takes about 1–3 minutes.</p>
+          <details>
+            <summary>Advanced</summary>
+            <label>Proxy URL (only if your browser blocks the request)<input id="cloudProxy" type="text" placeholder="https://printforge-proxy.you.workers.dev" spellcheck="false" /></label>
+            <p class="muted small">A ready-made free Cloudflare Worker is in <code>proxy/cloudflare-worker.js</code> in this site's GitHub repo.</p>
+          </details>
+        </div>
+        <button id="generateBtn" class="btn primary wide">✨ Make 3D model</button>
+      </section>
+
+      <!-- 3. TRANSFORM -->
+      <section id="transformCard" class="card hidden">
+        <h2><span class="step" id="transformStep">3</span> Size &amp; orientation</h2>
+        <div class="row2">
+          <label>Scale (%)<input id="scale" type="number" min="1" max="5000" step="1" value="100" /></label>
+          <label>Height (Z) mm<input id="targetZ" type="number" min="0.5" step="0.5" /></label>
+        </div>
+        <div class="btnrow">
+          <button class="btn" data-rot="x">⟲ X 90°</button>
+          <button class="btn" data-rot="y">⟲ Y 90°</button>
+          <button class="btn" data-rot="z">⟲ Z 90°</button>
+          <button class="btn" id="autoOrient" title="Find the orientation with the biggest flat base and fewest overhangs">🪄 Auto-orient</button>
+          <button class="btn" id="fitBed">⤢ Fit to bed</button>
+          <button class="btn" id="resetXf">↺ Reset</button>
+        </div>
+      </section>
+    </aside>
+
+    <section class="stage">
+      <div id="viewer" class="viewer"></div>
+      <div class="viewer-tools">
+        <div class="seg" id="viewMode">
+          <button data-mode="color" title="The colours from the photo">Colour</button>
+          <button data-mode="solid" class="on">Solid</button>
+          <button data-mode="overhang" title="Red = needs support">Overhangs</button>
+          <button data-mode="lithophane" title="Simulate light shining through">Backlit</button>
+        </div>
+        <div class="seg" id="viewCams">
+          <button data-view="iso">3D</button><button data-view="top">Top</button><button data-view="front">Front</button><button data-view="side">Side</button>
+        </div>
+      </div>
+      <div id="stats" class="stats hidden"></div>
+      <div id="empty" class="empty">
+        <div class="empty-inner">
+          <div class="big">🖼️ ➜ 🧊 ➜ 🖨️</div>
+          <h1>Turn a picture into a 3D print</h1>
+          <p>Drop a photo, drawing or logo. AI running <b>in your browser</b> estimates depth and cuts out the subject. Pick a style, your printer and your slicer, and you get a file with settings tuned for that printer.</p>
+          <p class="muted">Already have a model? Drop an STL, STEP, OBJ or 3MF to get it print-ready.</p>
+        </div>
+      </div>
+      <div id="busy" class="busy hidden">
+        <div class="spinner"></div>
+        <div id="busyText">Working…</div>
+        <div class="bar"><div id="busyBar"></div></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- PRINT BAR -->
+  <footer class="printbar">
+    <label>Printer
+      <select id="printer"></select>
+    </label>
+    <label>Nozzle
+      <select id="nozzle"></select>
+    </label>
+    <label>Filament
+      <select id="material"></select>
+    </label>
+    <label>Quality
+      <select id="quality"></select>
+    </label>
+    <label>Use
+      <select id="purpose"></select>
+    </label>
+    <label>Slicer
+      <select id="slicer"></select>
+    </label>
+    <button id="printBtn" class="btn print" disabled>🖨️ Print</button>
+  </footer>
+
+  <div id="customPrinter" class="custom hidden">
+    <b>Custom printer</b>
+    <label>Bed X<input id="cbx" type="number" value="220" /></label>
+    <label>Bed Y<input id="cby" type="number" value="220" /></label>
+    <label>Max Z<input id="cbz" type="number" value="250" /></label>
+    <label>Type
+      <select id="ckin">
+        <option value="slow">Classic (Marlin, Bowden)</option>
+        <option value="medium" selected>Upgraded (direct drive)</option>
+        <option value="fast">Fast (Klipper / CoreXY)</option>
+      </select>
+    </label>
+  </div>
+
+  <!-- PRINT DIALOG -->
+  <dialog id="printDialog">
+    <form method="dialog" class="dlg">
+      <header class="dlg-head">
+        <h2 id="dlgTitle">Ready to print</h2>
+        <button class="x" value="cancel" aria-label="Close">✕</button>
+      </header>
+      <div class="dlg-body">
+        <div class="dlg-left">
+          <img id="dlgShot" alt="Model preview" />
+          <div id="dlgSummary" class="summary"></div>
+          <div id="dlgColors" class="colors hidden">
+            <label>Colours<select id="colorCount"></select></label>
+            <div id="palette" class="palette"></div>
+            <p id="colorHint" class="muted small"></p>
+            <div id="colorSteps" class="color-steps small"></div>
+          </div>
+        </div>
+        <div class="dlg-right">
+          <div id="dlgWarnings"></div>
+          <table id="dlgTable" class="settings"></table>
+          <details>
+            <summary>Why these settings?</summary>
+            <ul id="dlgNotes"></ul>
+          </details>
+          <p id="dlgHowTo" class="howto"></p>
+        </div>
+      </div>
+      <footer class="dlg-foot">
+        <div class="other">
+          <span class="muted small">Just the mesh:</span>
+          <button type="button" class="btn small" data-raw="stl">STL</button>
+          <button type="button" class="btn small" data-raw="3mf">3MF</button>
+          <button type="button" class="btn small" data-raw="obj">OBJ</button>
+          <button type="button" class="btn small" data-raw="txt">Settings .txt</button>
+        </div>
+        <button type="button" id="exportBtn" class="btn primary">⬇️ Export</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast hidden"></div>
+</body>
+</html>
