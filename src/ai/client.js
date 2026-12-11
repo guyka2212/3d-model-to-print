@@ -56,6 +56,16 @@ export function tsrBuildMesh(token, opts, photo, onProgress) {
   return call('tsr-mesh', { token, opts, photo }, onProgress);
 }
 
+/** detailed 3D (TripoSG, WebGPU): the prepared 224×224 photo → a shape kept in the worker under `token` */
+export function tsgShape(input, token, steps, onProgress) {
+  return call('tsg-shape', { input, token, steps }, onProgress);
+}
+
+/** @returns {Promise<{positions: Float32Array, indices: Uint32Array, colors: Float32Array, tilt: number}>} */
+export function tsgBuildMesh(token, opts, photo, onProgress) {
+  return call('tsg-mesh', { token, opts, photo }, onProgress);
+}
+
 export function detectDevice() {
   return call('device');
 }

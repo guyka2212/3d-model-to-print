@@ -7,6 +7,7 @@ import { SLICERS, getSlicer } from './data/slicers.js';
 import { QUALITIES, PURPOSES, recommend, settingsTable } from './settings/recommend.js';
 import { STYLES, defaultParams, generateMesh, looksLikeBox, cutoutFor3D } from './mesh/generate.js';
 import { prepareTsrImage } from './mesh/tsr.js';
+import { prepareTsgImage } from './mesh/tsg.js';
 import { analyzeGeometry } from './mesh/analyze.js';
 import {
   loadImageFile, canvasToBlob, alphaField, heuristicMask, heuristicDepth, cleanMask, fieldToDataURL,
@@ -15,7 +16,7 @@ import {
 import { MODEL_EXTS, loadModelFile } from './io/importers.js';
 import { weld, toSTL, toOBJ, to3MF, buildSlicerPackage, settingsSheet, download, fmtTime, colorHowTo } from './io/exporters.js';
 import { filamentPalette, hex, colorName } from './mesh/color.js';
-import { estimateDepth, removeBackground, detectDevice, embedImage, tsrEncode, tsrBuildMesh } from './ai/client.js';
+import { estimateDepth, removeBackground, detectDevice, embedImage, tsrEncode, tsrBuildMesh, tsgShape, tsgBuildMesh } from './ai/client.js';
 import { classifyEmbedding, CLASSIFY_MODEL, PLANS, niceCat, AI3D_CATS, AI3D_WHY } from './ai/classify.js';
 import { PROVIDERS, cloudImageTo3D } from './cloud/providers.js';
 
@@ -25,12 +26,14 @@ const CLOUD_STYLE = {
   desc: 'A complete, all-round 3D model (back and sides too) made by an online AI service (Meshy or Tripo) with your own API key. Your image is uploaded to that service.',
   params: [{ key: 'width', label: 'Width (mm)', min: 10, max: 250, step: 1, value: 60 }],
 };
-// Full 3D from one photo with an AI that builds the whole object, back included (TripoSR, in the
-// browser; the networks run in the AI worker, see src/mesh/tsr.js).
+// Full 3D from one photo with an AI that builds the whole object, back included, in the browser:
+// TripoSG for detailed shapes (WebGPU, 3.5 GB), TripoSR when that can't run or finds no clear
+// shape (485 MB). The networks run in the AI worker, see src/mesh/tsg.js and src/mesh/tsr.js.
 const AI3D_STYLE = {
   id: 'ai3d', name: 'AI 3D (full 360°)', icon: '🧠',
-  desc: 'An AI that builds the whole object from the one photo, back and sides included, with the photo painted on the side it shows. Runs in your browser (best with WebGPU); the model is downloaded once (~485 MB).',
+  desc: 'An AI that builds the whole object from the one photo, back and sides included, with the photo painted on the side it shows. Runs in your browser: the detailed AI needs WebGPU and a one-time 3.5 GB download; the fast one (~485 MB) works everywhere. Sharp, well-lit photos of the whole object work best.',
   params: [
+    { key: 'steps', label: 'Shape steps (detailed AI: more = cleaner, slower)', min: 10, max: 50, step: 5, value: 25 },
     { key: 'size', label: 'Size: longest side (mm)', min: 10, max: 250, step: 1, value: 80 },
     { key: 'resolution', label: 'Detail', min: 96, max: 256, step: 32, value: 160 },
     { key: 'smooth', label: 'Smoothing', min: 0, max: 3, step: 1, value: 2 },
@@ -66,7 +69,7 @@ const prefs = JSON.parse(localStorage.getItem('printforge-prefs') || '{}');
 const savePrefs = () => localStorage.setItem('printforge-prefs', JSON.stringify({
   printer: $('printer').value, nozzle: $('nozzle').value, material: $('material').value,
   quality: $('quality').value, purpose: $('purpose').value, slicer: $('slicer').value,
-  aiQuality: $('aiQuality').value, custom: customValues(), autoStyle: $('autoStyle').checked, use3dAI: $('use3dAI').checked,
+  aiQuality: $('aiQuality').value, custom: customValues(), autoStyle: $('autoStyle').checked, use3dAI: $('use3dAI').checked, ai3dBest: $('ai3dBest').checked,
 }));
 
 const viewer = new Viewer($('viewer'));
@@ -112,6 +115,7 @@ fillSelect($('slicer'), SLICERS.map((s) => ({ label: s.name, value: s.id })), pr
 if (prefs.aiQuality) $('aiQuality').value = prefs.aiQuality;
 if (prefs.autoStyle === false) $('autoStyle').checked = false;
 if (prefs.use3dAI === false) $('use3dAI').checked = false;
+if (prefs.ai3dBest === false) $('ai3dBest').checked = false;
 if (prefs.custom) { $('cbx').value = prefs.custom.x; $('cby').value = prefs.custom.y; $('cbz').value = prefs.custom.z; $('ckin').value = prefs.custom.kin; }
 
 function customValues() {
@@ -268,6 +272,7 @@ async function recognise(blob) {
     $('recog').textContent = "🧠 Couldn't run object recognition here, so the style stays as it is.";
   }
 }
+$('ai3dBest').onchange = () => { savePrefs(); if (state.style === 'ai3d' && state.image) runGenerate(); };
 $('use3dAI').onchange = () => { savePrefs(); if ($('autoStyle').checked && state.image) recognise(state.image.blob).then(() => { idle(); runGenerate(); }); };
 $('autoStyle').onchange = () => { savePrefs(); if ($('autoStyle').checked && state.image) recognise(state.image.blob).then(() => { idle(); runGenerate(); }); };
 
@@ -384,6 +389,7 @@ $('generateBtn').onclick = () => runGenerate({ cloudRequest: true });
 
 // ------------------------------------------------------------------ AI 3D (full 360°, in the browser)
 let tokenSeq = 0;
+let tsgOff = ''; // why the detailed AI can't run on this device (after it failed to start), '' = untried / fine
 async function runAI3D() {
   if (generating) { pendingGen = true; return; }
   generating = true;
@@ -391,19 +397,46 @@ async function runAI3D() {
   try {
     const mask = await getMask();
     const depth = await getDepth(mask); // only to clean the cut-out (shadows, floor)
-    const key = `${$('bgMode').value}|${$('aiQuality').value}`;
+    const p = state.params.ai3d;
+    const best = $('ai3dBest').checked && state.device === 'webgpu' && !tsgOff;
+    const key = `${$('bgMode').value}|${$('aiQuality').value}|${best ? `sg${p.steps}` : 'sr'}`;
+    const encodeFast = async () => {
+      const token = `t${++tokenSeq}`;
+      await tsrEncode(state.ai3d.prep.input, token, (label, f) => busy(label, f));
+      Object.assign(state.ai3d, { token, engine: 'sr' });
+    };
     if (!state.ai3d || state.ai3d.img !== img || state.ai3d.key !== key) {
       const cut = cutoutFor3D({ imageData: img.imageData, depth, mask });
-      const prep = prepareTsrImage(img.imageData, cut);
-      const token = `t${++tokenSeq}`;
-      await tsrEncode(prep.input, token, (label, p) => busy(label, p));
-      state.ai3d = { img, key, token, cut, prep };
+      state.ai3d = { img, key, cut, prep: prepareTsrImage(img.imageData, cut), token: null, engine: null };
+      if (best) {
+        try {
+          const token = `t${++tokenSeq}`;
+          await tsgShape(prepareTsgImage(img.imageData, cut), token, p.steps, (label, f) => busy(label, f));
+          Object.assign(state.ai3d, { token, engine: 'sg' });
+        } catch (e) {
+          console.warn('detailed 3D AI unavailable', e);
+          tsgOff = String(e?.message || e);
+          toast(`The detailed 3D AI can't run here (${tsgOff}). Using the fast one.`, true, 8000);
+        }
+      }
+      if (!state.ai3d.engine) await encodeFast();
     }
     if (state.image !== img) return; // a new photo came in meanwhile
     $('pvMask').src = fieldToDataURL(state.ai3d.cut);
-    const p = state.params.ai3d;
-    const { prep, token } = state.ai3d;
-    const m = await tsrBuildMesh(token, { resolution: p.resolution, smooth: p.smooth, sizeMm: p.size }, { img: img.imageData, crop: prep.crop, cover: prep.cover }, (label, f) => busy(label, f));
+    const { prep } = state.ai3d;
+    const opts = { resolution: p.resolution, smooth: p.smooth, sizeMm: p.size };
+    const photo = { img: img.imageData, crop: prep.crop, cover: prep.cover };
+    let m = null;
+    if (state.ai3d.engine === 'sg') {
+      try {
+        m = await tsgBuildMesh(state.ai3d.token, opts, photo, (label, f) => busy(label, f));
+      } catch (e) {
+        if (!/clear shape|no solid object/.test(String(e?.message))) throw e;
+        toast('The detailed 3D AI couldn\'t make out a clear shape (a blurry, dark or partly hidden photo?). Using the fast AI for this one; a sharper photo of the whole object helps.', true, 10000);
+        await encodeFast();
+      }
+    }
+    if (!m) m = await tsrBuildMesh(state.ai3d.token, opts, photo, (label, f) => busy(label, f));
     if (state.image !== img) return;
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(m.positions, 3));

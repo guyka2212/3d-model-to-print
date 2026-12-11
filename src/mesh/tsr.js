@@ -84,11 +84,11 @@ export function triplaneFeatures(tp, pts, out = null) {
  * surface is, and only the fine cells near it are decoded (5–10× fewer points than the full grid).
  * @param {(pts: Float32Array) => Promise<{density: Float32Array}>} decode density at points (xyz…)
  */
-export async function densityGrid(decode, n, onProgress) {
-  const R = TSR_RADIUS, step = (2 * R) / (n - 1), at = (i) => -R + i * step;
+export async function densityGrid(decode, n, onProgress, { radius = TSR_RADIUS, level = TSR_THRESHOLD, batch = 65536 } = {}) {
+  const R = radius, step = (2 * R) / (n - 1), at = (i) => -R + i * step;
   const grid = new Float32Array(n * n * n).fill(NaN);
   const idx = (i, j, k) => (i * n + j) * n + k;
-  const BATCH = 65536;
+  const BATCH = batch;
   const run = async (list) => {
     for (let s = 0; s < list.length; s += BATCH) {
       const part = list.subarray(s, Math.min(list.length, s + BATCH));
@@ -113,7 +113,7 @@ export async function densityGrid(decode, n, onProgress) {
   const mark = new Uint8Array(nc * nc * nc);
   for (let a = 0; a < nc - 1; a++) for (let b = 0; b < nc - 1; b++) for (let d = 0; d < nc - 1; d++) {
     let lo = false, hi = false;
-    for (let q = 0; q < 8; q++) { const v = cval(a + (q & 1), b + ((q >> 1) & 1), d + ((q >> 2) & 1)); if (v > TSR_THRESHOLD) hi = true; else lo = true; }
+    for (let q = 0; q < 8; q++) { const v = cval(a + (q & 1), b + ((q >> 1) & 1), d + ((q >> 2) & 1)); if (v > level) hi = true; else lo = true; }
     if (lo && hi) for (let da = -1; da <= 1; da++) for (let db = -1; db <= 1; db++) for (let dd = -1; dd <= 1; dd++) {
       const A = a + da, B = b + db, D = d + dd;
       if (A >= 0 && B >= 0 && D >= 0 && A < nc && B < nc && D < nc) mark[(A * nc + B) * nc + D] = 1;
@@ -223,9 +223,9 @@ export function smoothMesh(positions, indices, iters = 6) {
 }
 
 /** separable [1 2 1] blur of the log density (the decoder's raw output scale), `passes` times */
-export function smoothDensity(grid, n, passes = 1) {
+export function smoothDensity(grid, n, passes = 1, linear = false) {
   const g = new Float32Array(grid.length);
-  for (let i = 0; i < g.length; i++) g[i] = Math.log(Math.max(1e-6, grid[i]));
+  for (let i = 0; i < g.length; i++) g[i] = linear ? grid[i] : Math.log(Math.max(1e-6, grid[i]));
   const t = new Float32Array(g.length);
   const strides = [n * n, n, 1];
   for (let p = 0; p < passes; p++) for (const s of strides) {
@@ -236,7 +236,7 @@ export function smoothDensity(grid, n, passes = 1) {
     }
     g.set(t);
   }
-  for (let i = 0; i < g.length; i++) g[i] = Math.exp(g[i]);
+  if (!linear) for (let i = 0; i < g.length; i++) g[i] = Math.exp(g[i]);
   return g;
 }
 
@@ -257,7 +257,15 @@ export async function tsrMesh(decode, { resolution = 160, smooth = 1, sizeMm = 1
   const P = smoothMesh(m.positions, m.indices, 4);
   const { color } = await decode(P);
   onProgress?.(1);
-  const colors = photo ? projectPhoto(P, m.indices, color, photo) : Float32Array.from(color);
+  return finishMesh(P, m.indices, color, photo, sizeMm);
+}
+
+/**
+ * Shared by both 3D AIs: a closed mesh in TripoSR's frame (camera on +X, Z up, the photo's right =
+ * +Y; about ±0.5 units) → photo colours, the app's frame, stood on its base, scaled to `sizeMm`.
+ */
+export function finishMesh(P, I, color, photo, sizeMm) {
+  const colors = photo ? projectPhoto(P, I, color, photo) : Float32Array.from(color);
   // TripoSR's frame: the camera looks from +x, z up, the photo's right is +y.
   // App frame: front faces −Y (camera at −Y), z up, photo's right = +X.  (x, y, z) → (y, −x, z)
   let mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
@@ -268,7 +276,7 @@ export async function tsrMesh(decode, { resolution = 160, smooth = 1, sizeMm = 1
   }
   // photos taken from above give a tilted object (the model works in the camera's frame): stand
   // it on its flat bottom if it has one
-  const tilt = levelTilt(out, m.indices);
+  const tilt = levelTilt(out, I);
   if (tilt) {
     const c = Math.cos(tilt), sn = Math.sin(tilt);
     mn = [Infinity, Infinity, Infinity]; mx = [-Infinity, -Infinity, -Infinity];
@@ -282,7 +290,7 @@ export async function tsrMesh(decode, { resolution = 160, smooth = 1, sizeMm = 1
   for (let v = 0; v < out.length; v += 3) {
     out[v] = (out[v] - (mn[0] + mx[0]) / 2) * s; out[v + 1] = (out[v + 1] - (mn[1] + mx[1]) / 2) * s; out[v + 2] = (out[v + 2] - mn[2]) * s;
   }
-  return { positions: out, indices: m.indices, colors, tilt };
+  return { positions: out, indices: I, colors, tilt };
 }
 
 /**

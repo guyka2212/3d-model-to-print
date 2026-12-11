@@ -8,7 +8,9 @@ Nothing is uploaded to a server. Images, models and AI inference all stay on the
 
 ## Features
 
-- **Full 3D from one photo with in-browser AI ("AI 3D (full 360°)")**: [TripoSR](https://github.com/VAST-AI-Research/TripoSR) (Tripo AI + Stability AI, MIT; the 8-bit browser build [cgb/triposr-onnx-webgpu](https://huggingface.co/cgb/triposr-onnx-webgpu), ~485 MB, downloaded once and kept in the browser's cache) builds the whole object, back and sides included: handles, holes and the far side are really there, not guessed from a depth map. It runs on [ONNX Runtime Web](https://onnxruntime.ai/), on WebGPU (seconds) or WASM (about a minute). The cut-out is cleaned first (shadows and the floor taken out with the depth map, so they aren't built). The surface is extracted from the AI's density field (coarse-to-fine grid, smoothed, closed and watertight), a photo taken from above is stood upright on its flat bottom, the photo itself is painted onto the side the camera saw (the camera is fitted to the outline), and the unseen side gets the AI's colours matched to the photo's. Recognition picks it for 3D things (not boxes, faces, flat artwork or scenes) when the browser has WebGPU; it can be switched off ("Use the full 3D AI…").
+- **Full 3D from one photo with in-browser AI ("AI 3D (full 360°)")**, two AIs:
+  - *Detailed shapes*: [TripoSG](https://github.com/VAST-AI-Research/TripoSG) (VAST-AI-Research, SIGGRAPH 2025, MIT; the compressed WebGPU build [cgb/triposg-onnx-webgpu](https://huggingface.co/cgb/triposg-onnx-webgpu), ~3.5 GB, downloaded once and streamed into the browser's cache) is a 1.5B-parameter rectified-flow diffusion transformer over an SDF latent: crisp edges, flat faces and separate parts (wheels, handles) instead of soft blobs. It needs WebGPU with 16-bit floats; "Shape steps" (default 25) trades time for cleaner surfaces. It has no colours, so the photo is projected onto the seen side and its blurred colours carried through to the back. It needs a sharp photo of the whole object: when the field it returns has no clear shape (blurry, dark or cropped photos), or WebGPU can't run it, the app switches to TripoSR by itself and says why. Untick "Detailed shapes" to always use TripoSR.
+  - *Fast*: [TripoSR](https://github.com/VAST-AI-Research/TripoSR) (Tripo AI + Stability AI, MIT; the 8-bit browser build [cgb/triposr-onnx-webgpu](https://huggingface.co/cgb/triposr-onnx-webgpu), ~485 MB, downloaded once and kept in the browser's cache) builds the whole object, back and sides included: handles, holes and the far side are really there, not guessed from a depth map. It runs on [ONNX Runtime Web](https://onnxruntime.ai/), on WebGPU (seconds) or WASM (about a minute). The cut-out is cleaned first (shadows and the floor taken out with the depth map, so they aren't built). The surface is extracted from the AI's density field (coarse-to-fine grid, smoothed, closed and watertight), a photo taken from above is stood upright on its flat bottom, the photo itself is painted onto the side the camera saw (the camera is fitted to the outline), and the unseen side gets the AI's colours matched to the photo's. Recognition picks it for 3D things (not boxes, faces, flat artwork or scenes) when the browser has WebGPU; it can be switched off ("Use the full 3D AI…").
 - **Image → 3D with in-browser AI** ([Transformers.js](https://github.com/huggingface/transformers.js) on WebGPU, falling back to WASM):
   - Depth estimation: Depth-Anything V2 (Small or Base)
   - Background removal: RMBG-1.4, falling back to ISNet, then MODNet
@@ -67,8 +69,9 @@ AI model weights (about 50–200 MB) download from the Hugging Face Hub the firs
 src/
   main.js              UI wiring
   viewer.js            Three.js build-plate preview
-  ai/worker.js         Transformers.js models + the full-3D AI (runs in a Web Worker)
-  mesh/tsr.js          full-3D AI: photo prep, triplane sampling, surface, levelling, photo colours
+  ai/worker.js         Transformers.js models + the full-3D AIs (runs in a Web Worker)
+  mesh/tsr.js          full-3D AI (fast): photo prep, triplane sampling, surface, levelling, photo colours
+  mesh/tsg.js          full-3D AI (detailed): photo prep, flow schedule, SDF surface
   image/process.js     image loading, masks, blur, distance transform, fallbacks
   mesh/generate.js     the 6 styles → closed, watertight meshes
   mesh/analyze.js      volume, overhangs, bed contact
@@ -82,5 +85,5 @@ src/
 
 - RMBG-1.4 is released by BRIA AI for **non-commercial use**. For a commercial site, remove it from `BG_MODELS` in `src/ai/worker.js`. ISNet and MODNet are used instead.
 - Depth-Anything V2 Small is Apache-2.0. The Base model is CC-BY-NC-4.0.
-- TripoSR is MIT (its DINO image encoder Apache-2.0).
+- TripoSR is MIT (its DINO image encoder Apache-2.0). TripoSG is MIT (its DINOv2 encoder Apache-2.0, Meta AI); its reference pipeline's background remover is non-commercial and is not used here.
 - The settings are good starting points, not a calibration. Run your printer's flow and temperature calibration for best results.

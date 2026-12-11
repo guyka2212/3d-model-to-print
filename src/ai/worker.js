@@ -5,6 +5,7 @@ import { pipeline, env, RawImage, AutoProcessor, CLIPVisionModelWithProjection }
 // the same ONNX Runtime that transformers.js uses (one copy, its WASM paths already set)
 import * as ort from 'onnxruntime-web/webgpu';
 import { triplaneFeatures, tsrMesh } from '../mesh/tsr.js';
+import { tsgFlow, tsgMesh, TSG_SIZE, TSG_TOKENS, TSG_CHANNELS } from '../mesh/tsg.js';
 
 env.allowLocalModels = false;
 env.useBrowserCache = true;
@@ -155,8 +156,8 @@ let tsrPromise = null;
 const triplanes = new Map(); // token → triplane (the last few photos)
 
 /** a file from the model repo: from the browser's cache when it's there, else downloaded (with progress) and cached */
-async function fetchCached(name, onBytes) {
-  const url = TSR_REPO + name;
+async function fetchCached(name, onBytes, repo = TSR_REPO) {
+  const url = repo + name;
   let cache = null;
   try { cache = await caches.open('printforge-models-v1'); } catch { /* no Cache API (private mode): download every time */ }
   const hit = cache && (await cache.match(url));
@@ -224,6 +225,108 @@ async function runTsrMesh({ id, token, opts, photo }) {
   self.postMessage({ id, type: 'result', result: m }, [m.positions.buffer, m.indices.buffer, m.colors.buffer]);
 }
 
+// ---------------------------------------------------------------- detailed 3D shapes (TripoSG)
+// TripoSG (VAST-AI-Research, MIT) compressed for WebGPU (~3.5 GB, once): DINOv2 image encoder →
+// 25-ish steps of a 1.5B diffusion transformer → VAE → an SDF decoder queried while the surface
+// is extracted (src/mesh/tsg.js). WebGPU only: on the CPU a shape would take a quarter of an hour.
+const TSG_REPO = 'https://huggingface.co/cgb/triposg-onnx-webgpu/resolve/main/';
+const TSG_FILES = {
+  enc: ['triposg_image_encoder_q8.onnx', 'triposg_image_encoder_q8.onnx.data', 345.3e6],
+  dit: ['triposg_dit_step_fp16.onnx', 'triposg_dit_step_fp16.onnx.data', 2880.2e6],
+  vae: ['triposg_vae_latents_q8.onnx', 'triposg_vae_latents_q8.onnx.data', 227.4e6],
+  dec: ['triposg_vae_decoder.onnx', null, 50.6e6],
+};
+let tsgPromise = null;
+const kvCaches = new Map(); // token → the VAE's kv cache for that photo's shape (the last few)
+
+/**
+ * A big weights file as a URL ONNX Runtime can stream from: the browser's copy when it has one
+ * (a blob URL over the cached file, nothing held in memory here), else downloaded straight into
+ * the cache (streamed to disk, with progress). Without the Cache API, the download URL itself.
+ */
+async function cachedUrl(url, onBytes) {
+  let cache = null;
+  try { cache = await caches.open('printforge-models-v1'); } catch { return url; }
+  let hit = await cache.match(url);
+  if (!hit) {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`Couldn't download the 3D AI model (${res.status}).`);
+    const total = +res.headers.get('content-length') || 0;
+    let got = 0;
+    const counted = res.body.pipeThrough(new TransformStream({ transform(chunk, ctl) { got += chunk.length; onBytes?.(got, total); ctl.enqueue(chunk); } }));
+    try {
+      await cache.put(url, new Response(counted, { headers: { 'content-length': String(total) } }));
+      hit = await cache.match(url);
+    } catch { return url; } // storage full: ONNX Runtime downloads it itself (every time)
+    if (!hit) return url;
+  }
+  return URL.createObjectURL(await hit.blob());
+}
+
+async function loadTsg(id) {
+  if (!tsgPromise) {
+    tsgPromise = (async () => {
+      const { device, fp16 } = await pickDevice();
+      if (device !== 'webgpu' || !fp16) throw new Error('The detailed 3D AI needs WebGPU with 16-bit float support');
+      const keys = Object.keys(TSG_FILES), got = Object.fromEntries(keys.map((k) => [k, 0]));
+      const total = keys.reduce((a, k) => a + TSG_FILES[k][2], 0);
+      const report = () => { const g = keys.reduce((a, k) => a + got[k], 0); self.postMessage({ id, type: 'progress', label: `Downloading the detailed 3D AI (${(g / 1e9).toFixed(2)} of ${(total / 1e9).toFixed(1)} GB, only once)`, progress: g / total }); };
+      const files = {};
+      for (const k of keys) { // one at a time: the big one alone is most of it, and it keeps memory low
+        const [model, data] = TSG_FILES[k];
+        const graph = await fetchCached(model, (g) => { got[k] = data ? 0 : g; report(); }, TSG_REPO);
+        const dataUrl = data ? await cachedUrl(TSG_REPO + data, (g) => { got[k] = g; report(); }) : null;
+        got[k] = TSG_FILES[k][2]; report();
+        files[k] = { graph, data, dataUrl };
+      }
+      self.postMessage({ id, type: 'progress', label: 'Starting the detailed 3D AI (loading 3 GB onto the GPU)…', progress: -1 });
+      const sess = {};
+      try {
+        for (const k of keys) {
+          const f = files[k];
+          sess[k] = await ort.InferenceSession.create(f.graph, { executionProviders: ['webgpu'], ...(f.data ? { externalData: [{ path: f.data, data: f.dataUrl }] } : {}) });
+        }
+      } finally {
+        for (const k of keys) if (files[k].dataUrl?.startsWith('blob:')) URL.revokeObjectURL(files[k].dataUrl);
+      }
+      return sess;
+    })();
+    tsgPromise.catch(() => { tsgPromise = null; });
+  }
+  return tsgPromise;
+}
+
+async function runTsgShape({ id, input, token, steps }) {
+  const s = await loadTsg(id);
+  self.postMessage({ id, type: 'progress', label: 'Reading the photo…', progress: -1 });
+  const emb = (await s.enc.run({ image: new ort.Tensor('float32', input, [1, 3, TSG_SIZE, TSG_SIZE]) })).image_embeds.data;
+  // batch of two: [no image (zeros), the photo] for classifier-free guidance
+  const embs = new Float32Array(2 * emb.length); embs.set(emb, emb.length);
+  const embT = new ort.Tensor('float32', embs, [2, 257, 1024]);
+  const t0 = Date.now();
+  const lat = await tsgFlow(async (l2, t) => {
+    const o = await s.dit.run({ latents: new ort.Tensor('float32', l2, [2, TSG_TOKENS, TSG_CHANNELS]), timestep: new ort.Tensor('float32', new Float32Array([t, t]), [2]), image_embeds: embT });
+    return o.velocity.data;
+  }, { steps, onProgress: (f) => {
+    const left = f > 0 ? Math.round(((Date.now() - t0) / f) * (1 - f) / 1000) : 0;
+    self.postMessage({ id, type: 'progress', label: `AI is shaping the 3D model (step ${Math.round(f * steps)} of ${steps}${f > 0.05 ? `, ~${left} s left` : ''})…`, progress: f });
+  } });
+  const kv = (await s.vae.run({ latents: new ort.Tensor('float32', lat, [1, TSG_TOKENS, TSG_CHANNELS]) })).kv_cache;
+  kvCaches.set(token, Float32Array.from(kv.data));
+  while (kvCaches.size > 3) kvCaches.delete(kvCaches.keys().next().value);
+  self.postMessage({ id, type: 'result', result: { token } });
+}
+
+async function runTsgMesh({ id, token, opts, photo }) {
+  const kv = kvCaches.get(token);
+  if (!kv) throw new Error('tsg: shape gone');
+  const s = await loadTsg(id);
+  const kvT = new ort.Tensor('float32', kv, [1, TSG_TOKENS, 1024]);
+  const sdf = async (pts) => (await s.dec.run({ kv_cache: kvT, points: new ort.Tensor('float32', pts, [1, pts.length / 3, 3]) })).sdf.data;
+  const m = await tsgMesh(sdf, { ...opts, photo, onProgress: (f) => self.postMessage({ id, type: 'progress', label: 'Making the 3D surface…', progress: f }) });
+  self.postMessage({ id, type: 'result', result: m }, [m.positions.buffer, m.indices.buffer, m.colors.buffer]);
+}
+
 self.onmessage = async (ev) => {
   const msg = ev.data;
   try {
@@ -232,6 +335,8 @@ self.onmessage = async (ev) => {
     else if (msg.type === 'classify') await runClassify(msg);
     else if (msg.type === 'tsr-encode') await runTsrEncode(msg);
     else if (msg.type === 'tsr-mesh') await runTsrMesh(msg);
+    else if (msg.type === 'tsg-shape') await runTsgShape(msg);
+    else if (msg.type === 'tsg-mesh') await runTsgMesh(msg);
     else if (msg.type === 'device') self.postMessage({ id: msg.id, type: 'result', result: await pickDevice() });
   } catch (e) {
     self.postMessage({ id: msg.id, type: 'error', error: String(e?.message || e) });
