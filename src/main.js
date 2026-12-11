@@ -16,7 +16,7 @@ import {
 import { MODEL_EXTS, loadModelFile } from './io/importers.js';
 import { weld, toSTL, toOBJ, to3MF, buildSlicerPackage, settingsSheet, download, fmtTime, colorHowTo } from './io/exporters.js';
 import { filamentPalette, hex, colorName } from './mesh/color.js';
-import { estimateDepth, removeBackground, detectDevice, embedImage, tsrEncode, tsrBuildMesh, tsgShape, tsgBuildMesh } from './ai/client.js';
+import { estimateDepth, removeBackground, detectDevice, embedImage, tsrEncode, tsrBuildMesh, tsgShape, tsgBuildMesh, tsgRelease } from './ai/client.js';
 import { classifyEmbedding, CLASSIFY_MODEL, PLANS, niceCat, AI3D_CATS, AI3D_WHY } from './ai/classify.js';
 import { PROVIDERS, cloudImageTo3D } from './cloud/providers.js';
 
@@ -401,6 +401,7 @@ async function runAI3D() {
     const best = $('ai3dBest').checked && state.device === 'webgpu' && !tsgOff;
     const key = `${$('bgMode').value}|${$('aiQuality').value}|${best ? `sg${p.steps}` : 'sr'}`;
     const encodeFast = async () => {
+      if (best) await tsgRelease().catch(() => {}); // after a failure: give the GPU memory back first
       const token = `t${++tokenSeq}`;
       await tsrEncode(state.ai3d.prep.input, token, (label, f) => busy(label, f));
       Object.assign(state.ai3d, { token, engine: 'sr' });
@@ -431,8 +432,9 @@ async function runAI3D() {
       try {
         m = await tsgBuildMesh(state.ai3d.token, opts, photo, (label, f) => busy(label, f));
       } catch (e) {
-        if (!/clear shape|no solid object/.test(String(e?.message))) throw e;
-        toast('The detailed 3D AI couldn\'t make out a clear shape (a blurry, dark or partly hidden photo?). Using the fast AI for this one; a sharper photo of the whole object helps.', true, 10000);
+        console.warn('detailed 3D AI: no mesh', e);
+        if (/clear shape|no solid object/.test(String(e?.message))) toast('The detailed 3D AI couldn\'t make out a clear shape (a blurry, dark or partly hidden photo?). Using the fast AI for this one; a sharper photo of the whole object helps.', true, 10000);
+        else toast(`The detailed 3D AI failed on this device (${e?.message || e}). Using the fast AI.`, true, 10000);
         await encodeFast();
       }
     }

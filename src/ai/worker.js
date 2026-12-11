@@ -296,33 +296,59 @@ async function loadTsg(id) {
   return tsgPromise;
 }
 
+/** what failed, for the message: "running the shape AI: <GPU error>" */
+const stage = async (what, f) => { try { return await f(); } catch (e) { throw new Error(`${what}: ${e?.message || e}`); } };
+
+/** free the detailed AI's GPU memory (before the fast AI takes over after a failure) */
+async function releaseTsg() {
+  const p = tsgPromise; tsgPromise = null; kvCaches.clear();
+  if (!p) return;
+  try { const s = await p; for (const k of Object.keys(s)) await s[k].release?.(); } catch { /* it never loaded */ }
+}
+
 async function runTsgShape({ id, input, token, steps }) {
-  const s = await loadTsg(id);
+  const s = await stage('loading the detailed AI', () => loadTsg(id));
   self.postMessage({ id, type: 'progress', label: 'Reading the photo…', progress: -1 });
-  const emb = (await s.enc.run({ image: new ort.Tensor('float32', input, [1, 3, TSG_SIZE, TSG_SIZE]) })).image_embeds.data;
+  const emb = await stage('reading the photo', async () => (await s.enc.run({ image: new ort.Tensor('float32', input, [1, 3, TSG_SIZE, TSG_SIZE]) })).image_embeds.data);
   // batch of two: [no image (zeros), the photo] for classifier-free guidance
   const embs = new Float32Array(2 * emb.length); embs.set(emb, emb.length);
   const embT = new ort.Tensor('float32', embs, [2, 257, 1024]);
   const t0 = Date.now();
-  const lat = await tsgFlow(async (l2, t) => {
+  const lat = await stage('shaping', () => tsgFlow(async (l2, t) => {
     const o = await s.dit.run({ latents: new ort.Tensor('float32', l2, [2, TSG_TOKENS, TSG_CHANNELS]), timestep: new ort.Tensor('float32', new Float32Array([t, t]), [2]), image_embeds: embT });
     return o.velocity.data;
   }, { steps, onProgress: (f) => {
     const left = f > 0 ? Math.round(((Date.now() - t0) / f) * (1 - f) / 1000) : 0;
     self.postMessage({ id, type: 'progress', label: `AI is shaping the 3D model (step ${Math.round(f * steps)} of ${steps}${f > 0.05 ? `, ~${left} s left` : ''})…`, progress: f });
-  } });
-  const kv = (await s.vae.run({ latents: new ort.Tensor('float32', lat, [1, TSG_TOKENS, TSG_CHANNELS]) })).kv_cache;
+  } }));
+  const kv = await stage('decoding the shape', async () => (await s.vae.run({ latents: new ort.Tensor('float32', lat, [1, TSG_TOKENS, TSG_CHANNELS]) })).kv_cache);
   kvCaches.set(token, Float32Array.from(kv.data));
   while (kvCaches.size > 3) kvCaches.delete(kvCaches.keys().next().value);
   self.postMessage({ id, type: 'result', result: { token } });
 }
 
+let tsgChunk = 1024; // decoder points per run (halved after a GPU failure)
 async function runTsgMesh({ id, token, opts, photo }) {
   const kv = kvCaches.get(token);
   if (!kv) throw new Error('tsg: shape gone');
   const s = await loadTsg(id);
   const kvT = new ort.Tensor('float32', kv, [1, TSG_TOKENS, 1024]);
-  const sdf = async (pts) => (await s.dec.run({ kv_cache: kvT, points: new ort.Tensor('float32', pts, [1, pts.length / 3, 3]) })).sdf.data;
+  // every point attends to all 2048 latent tokens (8 heads): 8192 points at once would need a
+  // 512 MB GPU buffer, more than many browsers allow. Small chunks, smaller still if one fails.
+  const sdf = async (pts) => {
+    const n = pts.length / 3, out = new Float32Array(n);
+    for (let a = 0; a < n;) {
+      const b = Math.min(n, a + tsgChunk);
+      try {
+        const r = await s.dec.run({ kv_cache: kvT, points: new ort.Tensor('float32', pts.slice(3 * a, 3 * b), [1, b - a, 3]) });
+        out.set(r.sdf.data, a); a = b;
+      } catch (e) {
+        if (tsgChunk <= 128) throw new Error(`making the surface: ${e?.message || e}`);
+        tsgChunk >>= 1;
+      }
+    }
+    return out;
+  };
   const m = await tsgMesh(sdf, { ...opts, photo, onProgress: (f) => self.postMessage({ id, type: 'progress', label: 'Making the 3D surface…', progress: f }) });
   self.postMessage({ id, type: 'result', result: m }, [m.positions.buffer, m.indices.buffer, m.colors.buffer]);
 }
@@ -337,6 +363,7 @@ self.onmessage = async (ev) => {
     else if (msg.type === 'tsr-mesh') await runTsrMesh(msg);
     else if (msg.type === 'tsg-shape') await runTsgShape(msg);
     else if (msg.type === 'tsg-mesh') await runTsgMesh(msg);
+    else if (msg.type === 'tsg-release') { await releaseTsg(); self.postMessage({ id: msg.id, type: 'result', result: true }); }
     else if (msg.type === 'device') self.postMessage({ id: msg.id, type: 'result', result: await pickDevice() });
   } catch (e) {
     self.postMessage({ id: msg.id, type: 'error', error: String(e?.message || e) });

@@ -66,6 +66,11 @@ export function tsgBuildMesh(token, opts, photo, onProgress) {
   return call('tsg-mesh', { token, opts, photo }, onProgress);
 }
 
+/** free the detailed AI's GPU memory */
+export function tsgRelease() {
+  return call('tsg-release');
+}
+
 export function detectDevice() {
   return call('device');
 }
